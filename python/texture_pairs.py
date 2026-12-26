@@ -42,6 +42,9 @@ def read_rgba(file):
     with Image.open(file) as image:
         if image.width * image.height > 64 * 1024 * 1024:
             raise ValueError("Texture is too large")
+        if image.mode == 'RGBA':
+            image.load()
+            return image
         return image.convert("RGBA")
 
 

@@ -12,8 +12,10 @@ from pc_layout import checked_file, game_roots, requested_bundles
 from texture_pairs import normalized
 
 
-def inventory(version):
+def inventory(version, expected=None):
     root = Path(version['source']).resolve(strict=True)
+    if expected is not None and {normalized(row['target']) for row in version['bindings']} != expected.keys():
+        return None
     result = {}
     for row in version['bindings']:
         name = normalized(row['target'])
@@ -104,6 +106,17 @@ def similar(source, other, kind, records):
             return None
     dims = []
     for i, (key, page) in enumerate(zip(names, pages)):
+        if other is not None:
+            ma, mb = page[1], peers[i][1]
+            same_mask = bool(ma and mb and previews._signature(ma[0]) == previews._signature(mb[0]))
+            if (not (ma or mb) or same_mask and ma[1] == mb[1]) and previews._signature(page[0]) == previews._signature(peers[i][0]):
+                # A different companion still needs a decision. Matching primary
+                # files need only their dimensions, even on a multi-page atlas.
+                with Image.open(page[0]) as image:
+                    if image.is_animated or image.width * image.height > 32_000_000:
+                        return None
+                    dims.append([image.size, image.size])
+                continue
         a = previews._page(page)
         if other is None:
             record = records.get(key)
@@ -113,8 +126,6 @@ def similar(source, other, kind, records):
             same_mask = False
         else:
             b = previews._page(peers[i])
-            ma, mb = page[1], peers[i][1]
-            same_mask = bool(ma and mb and previews._signature(ma[0]) == previews._signature(mb[0]))
         if not previews._match(a, b, same_mask, model):
             return None
         dims.append([b.size, a.size])
@@ -132,7 +143,7 @@ def run(request):
     # a newer or disabled version elsewhere in this part.
     for index, peer in enumerate(others):
         try:
-            if signatures == inventory(peer):
+            if signatures == inventory(peer, signatures):
                 return dict(success=True, status='identical', index=index)
         except (OSError, ValueError, KeyError):
             continue

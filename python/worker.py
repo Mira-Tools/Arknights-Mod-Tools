@@ -402,7 +402,9 @@ def texture_image(record, merge_alpha=False):
         if record.get('alphaAmbiguous') or not record.get('alphaTransformCompatible', True):
             raise ValueError('Separate alpha uses ambiguous references or different UV transforms')
         alpha_data = record['alphaObject'].read()
-        alpha = texture_picture(alpha_data).convert('RGB').getchannel('R')
+        mask = texture_picture(alpha_data)
+        alpha = mask.getchannel('R') if mask.mode in ('RGB', 'RGBA') else mask.convert('RGB').getchannel('R')
+        del mask
         if alpha.size != image.size:
             from PIL import Image
             mode = getattr(getattr(alpha_data, 'm_TextureSettings', None), 'm_FilterMode', None)
@@ -525,15 +527,8 @@ def run(request, *, payload_sink=None):
     candidates = []
     platforms = set()
     if bundles:
-        for bundle in bundles:
-            records, skipped, targets = bundle_records(bundle)
-            # A conversion writes a page once, under its model's name.
-            records = [record for record in records if not record.get('earlierName')]
-            warnings.extend(skipped)
-            for record in records:
-                record['source'] = bundle.relative_to(root).as_posix()
-            candidates.extend(records)
-            platforms.update(targets)
+        warning_at = len(warnings)
+        bundle_warnings = []
         warnings.append({"code": "resourceOnly"})
         for file in inputs:
             if file.suffix.lower() not in BUNDLE_EXTS:
@@ -583,17 +578,38 @@ def run(request, *, payload_sink=None):
                     and any(other.get('bundle') == item['bundle'] and normalized(other['target']) == Path(bundle).stem + '__texture_bg.png'
                             and len(candidate_choices(other)) == 1 for other in candidates)):
                 consumed.add(item['file'])
-    merged_alphas = set()
-    for candidate in candidates:
-        if not candidate.get('alphaObject'):
-            continue
-        choices = candidate_choices(candidate)
-        if len(choices) == 1 and not choices[0].get('alphaObject'):
-            if choices[0].get('alphaAmbiguous'):
-                raise ValueError('Current PC texture has ambiguous alpha references')
-            merged_alphas.add(id(candidate['alphaObject']))
+    def inputs_in_order():
+        if not bundles:
+            yield from resources(candidates)
+        for bundle in bundles:
+            records, skipped, targets = bundle_records(bundle)
+            bundle_warnings.extend(skipped)
+            platforms.update(targets)
+            source = bundle.relative_to(root).as_posix()
+            # A conversion writes a page once, under its model's name.
+            yield from resources([dict(record, source=source) for record in records if not record.get('earlierName')])
+            del records
+
+    def resources(group):
+        # Readers retain their Unity environment. Only siblings of one
+        # input can share a mask, so process one group at a time.
+        merged = set()
+        for candidate in group:
+            if not candidate.get('alphaObject'):
+                continue
+            choices = candidate_choices(candidate)
+            if len(choices) == 1 and not choices[0].get('alphaObject'):
+                if choices[0].get('alphaAmbiguous'):
+                    raise ValueError('Current PC texture has ambiguous alpha references')
+                merged.add(id(candidate['alphaObject']))
+        for item in group:
+            yield item, merged
+
+    selection = request.get('selectedIds')
+    keep = set(selection) if isinstance(selection, list) and all(isinstance(i, str) for i in selection) else None
+    fingerprints = {}
     signatures = {}
-    for item in candidates:
+    for item, merged_alphas in inputs_in_order():
         if item.get('file') in consumed:
             continue
         choices = item.get('linked') or candidate_choices(item)
@@ -663,15 +679,23 @@ def run(request, *, payload_sink=None):
                 signatures[relative.casefold()] = True
             del baseline_object
         key = relative.casefold()
-        if key in payloads:
-            if payloads[key][1] != data:
+        fingerprint = len(data), hashlib.sha256(data).hexdigest()
+        if key in fingerprints:
+            if fingerprints[key] != fingerprint:
                 raise ValueError("Conflicting output resource: " + relative)
+            del data
             continue
         plan_id = hashlib.sha256(key.encode('utf-8')).hexdigest()[:24]
-        payloads[key] = (relative, data, plan_id)
-        plans.append({'id': plan_id, 'source': item['source'], 'asset': item['asset'], 'target': relative, 'resource': name, 'bundle': bundle, 'matched': matched, 'changed': name != item['target'], 'comparison': comparison, 'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest(), 'extraTexture': '__texture_' in name, **({'alphaMergedFrom': item['alphaObject'].read().m_Name} if merge_alpha else {}), **({'alphaResampling': item['alphaResampling']} if item.get('alphaResampling') else {})})
+        fingerprints[key] = fingerprint
+        if payload_sink is not None or (output and (keep is None or plan_id in keep)):
+            payloads[key] = (relative, data, plan_id)
+        del data
+        plans.append({'id': plan_id, 'source': item['source'], 'asset': item['asset'], 'target': relative, 'resource': name, 'bundle': bundle, 'matched': matched, 'changed': name != item['target'], 'comparison': comparison, 'bytes': fingerprint[0], 'sha256': fingerprint[1], 'extraTexture': '__texture_' in name, **({'alphaMergedFrom': item['alphaObject'].read().m_Name} if merge_alpha else {}), **({'alphaResampling': item['alphaResampling']} if item.get('alphaResampling') else {})})
         if current and current.get('appearanceAliases'):
             plans[-1]['appearanceAliases'] = current['appearanceAliases']
+        item = generated = None
+    if bundles:
+        warnings[warning_at:warning_at] = bundle_warnings
     stock.classify(plans, signatures)
     if not plans:
         raise ValueError("No supported resource bindings found")

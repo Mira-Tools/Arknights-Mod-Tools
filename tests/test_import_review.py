@@ -10,6 +10,16 @@ import import_review
 
 
 class ImportReview(unittest.TestCase):
+    def test_equal_files_with_different_companions_only_need_page_sizes(self):
+        incoming = self.version('navy', 'red')
+        peer = self.version('navy')
+        name = peer['bindings'][0]['file']
+        (Path(peer['source']) / name).write_bytes((Path(incoming['source']) / name).read_bytes())
+        with patch.object(import_review.previews, '_page', side_effect=AssertionError('decoded identical pages')):
+            result = self.review(incoming, peer)
+        self.assertEqual(result['status'], 'similar')
+        self.assertEqual(result['sizes'], [[(128, 128), (128, 128)]])
+
     def test_generated_texture_is_compared_without_reopening_its_own_png(self):
         import worker
         from types import SimpleNamespace

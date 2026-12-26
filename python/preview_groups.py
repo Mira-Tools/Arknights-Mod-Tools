@@ -105,6 +105,27 @@ def _contours(a, b, cover, alpha, hist):
     return _tiles(C.multiply(a,opaque),C.multiply(b,opaque),zip(sizes,inner))
 
 
+def _strips(size):
+    width, height = size
+    rows = max(1, (256 * 1024) // width)
+    for y in range(0, height, rows):
+        yield (0, y, width, min(y + rows, height))
+
+
+def _visible_histogram(x, y, coverage):
+    # The common paths (near-identical and clearly different) finish at
+    # the histogram. Allocate full colour planes only for a spatial test.
+    hist = [0] * 256
+    for box in _strips(x.size):
+        mask = coverage.crop(box).convert('RGB')
+        a = C.multiply(x.crop(box).convert('RGB'), mask)
+        b = C.multiply(y.crop(box).convert('RGB'), mask)
+        counts = _max_rgb(C.difference(a,b)).histogram()
+        for i, count in enumerate(counts):
+            hist[i] += count
+    return hist
+
+
 def _match(x, y, same_mask, model):
     resized = x.size != y.size
     if x.size != y.size:
@@ -114,7 +135,7 @@ def _match(x, y, same_mask, model):
         if x.width>y.width:
             x,y=y,x
         y=y.resize(x.size, Image.Resampling.LANCZOS)
-    if not C.difference(x,y).getbbox(alpha_only=False):
+    if not any(C.difference(x.crop(box),y.crop(box)).getbbox(alpha_only=False) for box in _strips(x.size)):
         return 'same'
     ax, ay = x.getchannel('A'), y.getchannel('A')
     alpha = C.difference(ax,ay)
@@ -131,12 +152,18 @@ def _match(x, y, same_mask, model):
         return None
     if contour and (min(x.size)<1024 or not .002*count<sum(ah[33:])<.04*count):
         return None
-    cover = C.darker(ax,ay).convert('RGB')
+    cover = C.darker(ax,ay)
+    del ax, ay
+    if not contour:
+        del alpha
     # Compare visible colours separately from the contour. Opposite signs
     # around a compressed stroke cancel, a local repaint stays visible.
-    a,b = [C.multiply(im.convert('RGB'),cover) for im in (x,y)]
-    hist = _max_rgb(C.difference(a,b)).histogram()
+    hist = _visible_histogram(x, y, cover)
+    def colours(mask):
+        return [C.multiply(im.convert('RGB'), mask) for im in (x, y)]
     if contour:
+        cover = cover.convert('RGB')
+        a,b = colours(cover)
         return 'coverage' if _contours(a,b,cover,alpha,hist) else None
     peak = max(i for i,n in enumerate(hist) if n)
     mean = _mean(hist)
@@ -161,6 +188,7 @@ def _match(x, y, same_mask, model):
         limits = ((16,11),(32,7),(8,18),(4,43))
     if resampled:
         limits = ((64,8),(32,13),(16,24),(8,50),(4,98))
+    a,b = colours(cover.convert('RGB'))
     if not _tiles(a,b,((size,min(2,limit) if mean<.05 else limit) for size,limit in limits)):
         return None
     return 'resized' if resized else 'coverage' if shape else 'near'

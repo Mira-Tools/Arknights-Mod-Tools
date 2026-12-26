@@ -11,6 +11,18 @@ import atlas_reference
 
 
 class PreviewGroups(unittest.TestCase):
+    def test_strip_histogram_includes_last_row_and_transparent_pixels(self):
+        from PIL import ImageChops as chops
+        size = (1001, 511)
+        left = Image.new('RGBA', size, (155, 25, 1, 0))
+        right = Image.new('RGBA', size, (53, 72, 9, 255))
+        left.paste((144, 23, 66, 199), (0, 261, 1001, 511))
+        left.putpixel((1000, 510), (255, 254, 170, 227))
+        coverage = chops.darker(left.getchannel('A'), right.getchannel('A'))
+        a, b = [chops.multiply(im.convert('RGB'), coverage.convert('RGB')) for im in (left, right)]
+        expected = preview_groups._max_rgb(chops.difference(a, b)).histogram()
+        self.assertEqual(preview_groups._visible_histogram(left, right, coverage), expected)
+
     def test_each_page_is_hashed_once_per_group_request(self):
         with tempfile.TemporaryDirectory() as folder:
             entries = []
