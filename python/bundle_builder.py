@@ -16,6 +16,7 @@ from pathlib import Path, PurePosixPath
 import UnityPy
 from PIL import Image
 from UnityPy.enums import TextureFormat
+from stock import rgba_digest
 from worker import BUNDLE_EXTS, bundle_records, normalized, source_files
 from quality import art_size, bundle_quality, has_straight_alpha, page_enabled, pc_page, reconstruct, spine_size
 from texture_pairs import companions, read_rgba, scaled, stock_effect, use_mask
@@ -166,7 +167,7 @@ def texture_replacements(record, file, companion, explicit):
 
 
 def pixels(image):
-    return image.size, hashlib.sha256(image.tobytes()).digest()
+    return image.size, rgba_digest(image)
 
 
 def model_pages(records, winners, identity):
@@ -318,16 +319,20 @@ def build_one(task):
         write_texture(rec['object'], fixed[0], target, ready=True)
         write_texture(alpha, fixed[1], labels.get(identity(alpha), alpha.read().m_Name), ready=True)
         return True
+    # Keep decoded pages local to one replacement. A single dynamic atlas can
+    # otherwise stay alive through packing and the full read-back of the bundle.
+    def write_replacement(record, file):
+        alpha = record.get('alphaObject')
+        companion = pairs.get(str(file))
+        explicit = identity(alpha) in winners if alpha else companion and companion[0] in direct_files
+        replacements = list(texture_replacements(record, file, companion, explicit))
+        if len(replacements) == 2 and write_pair(record, replacements[1][1], replacements[0][1]):
+            return
+        for obj, image in replacements:
+            write_texture(obj, image, labels.get(identity(obj), record['target']))
     for record, file in winners.values():
         if record["kind"] == "texture":
-            alpha = record.get('alphaObject')
-            companion = pairs.get(str(file))
-            explicit = identity(alpha) in winners if alpha else companion and companion[0] in direct_files
-            replacements = list(texture_replacements(record, file, companion, explicit))
-            if len(replacements) == 2 and write_pair(record, replacements[1][1], replacements[0][1]):
-                continue
-            for obj, image in replacements:
-                write_texture(obj, image, labels.get(identity(obj), record['target']))
+            write_replacement(record, file)
         elif record["kind"] == "spine":
             data = record['object'].read()
             raw = file.read_bytes()
@@ -373,7 +378,7 @@ def build_one(task):
     for oid, signature in expected.items():
         actual = checked_objects[oid].read()
         if isinstance(signature, tuple):
-            if pixels(actual.image.convert('RGBA')) != signature:
+            if pixels(actual.image) != signature:
                 raise ValueError("Texture pixel round-trip check failed")
         elif actual.m_Script.encode("utf-8", "surrogateescape") != signature:
             raise ValueError("Spine byte round-trip check failed")

@@ -7,7 +7,7 @@ from pathlib import Path
 from texture_pairs import normalized
 
 
-def pixels(image):
+def rgba_digest(image):
     # The signature is the same sequence of top-down RGBA rows, including
     # invisible RGB. Avoid two full-sized copies from Pillow's tobytes().
     digest = hashlib.sha256()
@@ -17,7 +17,11 @@ def pixels(image):
         if strip.mode != 'RGBA':
             strip = strip.convert('RGBA')
         digest.update(strip.tobytes())
-    return f'{image.width}x{image.height}:' + digest.hexdigest()
+    return digest.digest()
+
+
+def pixels(image):
+    return f'{image.width}x{image.height}:' + rgba_digest(image).hex()
 
 
 def key(bundle, name, signature):

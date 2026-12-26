@@ -72,6 +72,7 @@ class TextureQuality(unittest.TestCase):
             image.putpixel((1026, 1082), 1 if mode == 'P' else (5, 153, 87, 0)[:len(mode)])
             expected = hashlib.sha256(image.convert('RGBA').tobytes()).hexdigest()
             self.assertEqual(stock.pixels(image), '1027x1083:' + expected)
+            self.assertEqual(bundle_builder.pixels(image), (image.size, bytes.fromhex(expected)))
 
     def test_alpha_evidence_is_combined_across_strips(self):
         image = Image.new('RGBA', (1024, 1024), (0, 0, 0, 255))
