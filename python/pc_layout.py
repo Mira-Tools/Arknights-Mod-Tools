@@ -28,7 +28,7 @@ def logical_stem(file):
 
 @lru_cache(maxsize=4)
 def _listing(root_value):
-    """Version, physical names, manifest name and content hashes for a readable list."""
+    """Version, physical names, manifest name and file identities for a readable list."""
     try:
         data = json.loads((Path(root_value) / HOT_UPDATE_LIST).read_text(encoding='utf-8'))
         names, revisions = {}, {}
@@ -38,7 +38,7 @@ def _listing(root_value):
                 key = logical_path(name).casefold()
                 names[key] = name.casefold()
                 if info.get('hash'):
-                    revisions[key] = info['hash']
+                    revisions[key] = info['hash'], info.get('md5'), info.get('abSize')
         manifest = data.get('manifestName')
         if not isinstance(manifest, str) or not re.fullmatch(r'[0-9a-f]{32}\.idx', manifest):
             manifest = None
@@ -199,12 +199,18 @@ def relocations(roots, bundles, remembered):
 
 
 def _superseded(roots, root, key, listing):
-    """Reject a fallback when both lists identify different revisions of the same bundle."""
+    """A changed distribution hash may describe the exact same installed AB."""
     if root == roots[0] or listing is None:
         return False
     newest = _listing(str(roots[0]))
     wanted = newest[3].get(key) if newest else None
-    return bool(wanted and listing[3].get(key, wanted) != wanted)
+    stored = listing[3].get(key)
+    if not wanted or not stored or wanted[0] == stored[0]:
+        return False
+    # abSize is the unpacked file length. totalSize can differ with compression.
+    _, md5, size = wanted
+    return not (isinstance(md5, str) and md5 and isinstance(stored[1], str) and md5.lower() == stored[1].lower()
+                and isinstance(size, int) and size > 0 and size == stored[2])
 
 
 def _listed(root, relative, roots):

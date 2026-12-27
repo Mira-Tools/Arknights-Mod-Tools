@@ -62,6 +62,20 @@ class Paths(unittest.TestCase):
   self.assertEqual(current_bundles(self.roots,{'char_002_amiya'}),[(art,original)])
   updated=self.file(self.roots[0],skin)
   self.assertEqual(requested_bundles(self.roots,[skin]),[(skin,updated)])
+ def test_changed_distribution_hash_keeps_identical_installed_files_only(self):
+  art='chararts/char_4228_closur.ab';skin='skinpack/char_4228_closur.ab'
+  extra='arts/dynchars/char_4228_closur.ab'
+  for root,revision,size in zip(self.roots,['new','old'],[5,4]):
+   root.mkdir()
+   rows=[{'name':art,'hash':revision,'md5':'abcd','abSize':4,'totalSize':size},
+         {'name':skin,'hash':revision,'md5':revision,'abSize':4},
+         {'name':extra,'hash':revision,'md5':'abcd','abSize':size}]
+   (root/'hot_update_list.json').write_text(json.dumps({'versionId':'26-12-23','abInfos':rows}),encoding='utf-8')
+  original=self.file(self.roots[1],art);self.file(self.roots[1],skin);self.file(self.roots[1],extra)
+  self.assertEqual(requested_bundles(self.roots,[art,skin,extra]),[(art,original)])
+  self.assertEqual(current_bundles(self.roots,{'char_4228_closur'}),[(art,original)])
+  updated=self.file(self.roots[0],art)
+  self.assertEqual(requested_bundles(self.roots,[art]),[(art,updated)])
  def test_generic_suffix_and_download_precedence(self):
   self.file(self.roots[1],'avg/imgs/cg.ab');expected=self.file(self.roots[0],'avg/imgs/cg.ab')
   self.assertEqual(current_bundles(self.roots,set(),['wrapper/imgs/cg.ab']),[('avg/imgs/cg.ab',expected)])
