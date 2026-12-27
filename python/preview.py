@@ -309,7 +309,7 @@ def game_character_bundles(roots, ids):
                     continue
                 relative = file.relative_to(root).as_posix()
                 # Voice packs are optional downloads the hot update list does not name as they lie.
-                if directory.startswith('audio/') or _listed(root, relative):
+                if directory.startswith('audio/') or _listed(root, relative, roots):
                     found.setdefault(logical_path(relative).casefold(), (logical_path(relative), file))
     return [found[name] for name in sorted(found)]
 
@@ -639,7 +639,7 @@ class Contents:
 
     def add_theme_art(self, theme):
         for root in self.roots:
-            file = _current_file(root, 'arts/ui/hometheme/common.ab')
+            file = _current_file(root, 'arts/ui/hometheme/common.ab', self.roots)
             if not file:
                 continue
             stat = file.stat()
@@ -1063,7 +1063,7 @@ class Contents:
         for _, (bundle, assets) in (bundle_assets(self.roots) or {}).items():
             if not any(name.casefold() in paths for name in assets):
                 continue
-            file = next((f for r in self.roots if (f := _current_file(r, bundle))), None)
+            file = next((f for r in self.roots if (f := _current_file(r, bundle, self.roots))), None)
             if not file or file.stat().st_size > MAX_BUNDLE:
                 continue
             for asset in UnityPy.load(file.read_bytes()).assets:

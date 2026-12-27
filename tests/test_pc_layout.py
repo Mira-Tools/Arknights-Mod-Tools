@@ -51,6 +51,17 @@ class Paths(unittest.TestCase):
   from pc_layout import clear_game_cache
   self.listing(downloaded,'26-11-23-00-00-00',[]);clear_game_cache()
   self.assertEqual(game_roots(str(exe)),[downloaded,installed])
+ def test_missing_download_excludes_old_skinpack_but_keeps_unchanged_install(self):
+  skin='skinpack/char_002_amiya.ab';art='chararts/char_002_amiya.ab'
+  for root,revision in zip(self.roots,['new','old']):
+   root.mkdir()
+   rows=[{'name':skin,'hash':revision},{'name':art,'hash':'same'}]
+   (root/'hot_update_list.json').write_text(json.dumps({'versionId':'26-12-23','abInfos':rows}),encoding='utf-8')
+  self.file(self.roots[1],skin);original=self.file(self.roots[1],art)
+  self.assertEqual(requested_bundles(self.roots,[skin]),[])
+  self.assertEqual(current_bundles(self.roots,{'char_002_amiya'}),[(art,original)])
+  updated=self.file(self.roots[0],skin)
+  self.assertEqual(requested_bundles(self.roots,[skin]),[(skin,updated)])
  def test_generic_suffix_and_download_precedence(self):
   self.file(self.roots[1],'avg/imgs/cg.ab');expected=self.file(self.roots[0],'avg/imgs/cg.ab')
   self.assertEqual(current_bundles(self.roots,set(),['wrapper/imgs/cg.ab']),[('avg/imgs/cg.ab',expected)])

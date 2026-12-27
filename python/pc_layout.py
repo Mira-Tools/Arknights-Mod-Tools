@@ -28,18 +28,21 @@ def logical_stem(file):
 
 @lru_cache(maxsize=4)
 def _listing(root_value):
-    """The version of a root's hot update list, its bundle file names by
-    logical path and its resource manifest name, or None when the root has no
-    readable list."""
+    """Version, physical names, manifest name and content hashes for a readable list."""
     try:
         data = json.loads((Path(root_value) / HOT_UPDATE_LIST).read_text(encoding='utf-8'))
-        names = {}
+        names, revisions = {}, {}
         for info in data['abInfos']:
             name = info['name']
             if name.lower().endswith('.ab'):
-                names[logical_path(name).casefold()] = name.casefold()
+                key = logical_path(name).casefold()
+                names[key] = name.casefold()
+                if info.get('hash'):
+                    revisions[key] = info['hash']
         manifest = data.get('manifestName')
-        return str(data['versionId']), names, manifest if isinstance(manifest, str) and re.fullmatch(r'[0-9a-f]{32}\.idx', manifest) else None
+        if not isinstance(manifest, str) or not re.fullmatch(r'[0-9a-f]{32}\.idx', manifest):
+            manifest = None
+        return str(data['versionId']), names, manifest, revisions
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
 
@@ -195,20 +198,30 @@ def relocations(roots, bundles, remembered):
     return moved
 
 
-def _listed(root, relative):
+def _superseded(roots, root, key, listing):
+    """Reject a fallback when both lists identify different revisions of the same bundle."""
+    if root == roots[0] or listing is None:
+        return False
+    newest = _listing(str(roots[0]))
+    wanted = newest[3].get(key) if newest else None
+    return bool(wanted and listing[3].get(key, wanted) != wanted)
+
+
+def _listed(root, relative, roots):
     """A file counts when its root lists it, or when the root has no list."""
     listing = _listing(str(root))
-    return listing is None or listing[1].get(logical_path(relative).casefold()) == relative.casefold()
+    key = logical_path(relative).casefold()
+    return listing is None or (listing[1].get(key) == relative.casefold() and not _superseded(roots, root, key, listing))
 
 
-def _current_file(root, logical):
+def _current_file(root, logical, roots):
     """The file a root holds for a logical bundle path, under its tagged name when it has one."""
     listing = _listing(str(root))
     if listing is None:
         file = checked_file(root, logical)
     else:
         name = listing[1].get(logical.casefold())
-        if not name:
+        if not name or _superseded(roots, root, logical.casefold(), listing):
             return None
         file = checked_file(root, name)
     return file if file.is_file() else None
@@ -270,12 +283,12 @@ def _bundle_index(root_values):
     # Keep complete logical paths; a basename alone may identify audio, art and
     # battle packages simultaneously. PersistentData wins for the same path.
     found = {}
-    for value in root_values:
-        root = Path(value)
+    roots = tuple(map(Path, root_values))
+    for root in roots:
         if root.is_dir():
             for file in root.rglob('*.ab'):
                 relative = file.relative_to(root).as_posix()
-                if _listed(root, relative):
+                if _listed(root, relative, roots):
                     found.setdefault(logical_path(relative).casefold(), (logical_path(relative), file))
     return tuple(found.values())
 
@@ -295,12 +308,14 @@ def requested_bundles(roots, requested):
             continue
         value = logical_path(relative_path(value))
         for root in roots:
-            file = _current_file(root, value)
+            file = _current_file(root, value, roots)
             if file:
                 found[value.casefold()] = (value, file)
                 break
         else:
-            unresolved.append(value)
+            # A known but not yet downloaded skinpack must not match chararts by basename.
+            if not any(listing and value.casefold() in listing[1] for listing in map(_listing, map(str, roots))):
+                unresolved.append(value)
     if not unresolved:
         return list(found.values())
     indexed = _bundle_index(tuple(str(root) for root in roots))
@@ -349,13 +364,13 @@ def current_bundles(roots, ids, requested=()):
                     continue
                 relative = file.relative_to(root).as_posix()
                 checked_file(root, relative)
-                if _listed(root, relative):
+                if _listed(root, relative, roots):
                     found.setdefault(logical_path(relative).casefold(), (logical_path(relative), file))
         for relative in SHARED_BUNDLES:
             prefix = 'charavatars_' if 'charavatars' in relative else 'charportraits_' if 'charportraits' in relative else 'effect__texture_'
             if relative not in requested and PurePosixPath(relative).name not in requested and not any(value.startswith(prefix) for value in requested):
                 continue
-            file = _current_file(root, relative)
+            file = _current_file(root, relative, roots)
             if file:
                 found.setdefault(relative.casefold(), (relative, file))
     return [found[key] for key in sorted(found)]
