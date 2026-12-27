@@ -618,16 +618,21 @@ def for_game(data, original):
     if not target:
         return data
     source = _header(data)
-    if not source or source[1] != target[1]:
+    if not source:
         raise ValueError(f'Incompatible Spine format for game version {target[0]}')
     version, is_json, start, end = source
     if version == target[0]:
         return data
     if not GAME_LAYOUT.fullmatch(target[0]):
         raise ValueError(f'Unsupported Spine conversion {version} -> {target[0]}')
-    read = read_json_skeleton if is_json else read_skeleton
-    read(data)
+    (read_json_skeleton if is_json else read_skeleton)(data)
     if target[0].startswith('4.'):
-        read(original)
-    # Include the length prefix in binary. Keep the Mod hash, all keys and JSON formatting.
-    return data[:start] + original[target[2]:target[3]] + data[end:]
+        (read_json_skeleton if target[1] else read_skeleton)(original)
+    # A .skel may contain JSON even when its counterpart is binary. Only the
+    # version comes from the game. Its encoding belongs to the incoming script.
+    tag = target[0].encode('ascii')
+    if not is_json:
+        if len(tag) >= 127:
+            raise ValueError('Invalid Spine version length')
+        tag = bytes([len(tag) + 1]) + tag
+    return data[:start] + tag + data[end:]

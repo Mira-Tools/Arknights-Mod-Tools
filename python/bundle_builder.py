@@ -340,7 +340,10 @@ def build_one(task):
             data = record['object'].read()
             raw = file.read_bytes()
             if record['target'].lower().endswith(('.skel', '.json')):
-                raw = spine.for_game(raw, script_bytes(data))
+                try:
+                    raw = spine.for_game(raw, script_bytes(data))
+                except ValueError as error:
+                    raise ValueError(f"{relative} / {record['target']}: {error}") from error
             data.m_Script = raw.decode("utf-8", "surrogateescape")
             data.save()
             expected[identity(record['object'])] = raw

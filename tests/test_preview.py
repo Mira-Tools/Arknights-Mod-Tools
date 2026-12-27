@@ -107,10 +107,18 @@ class SpineFiles(unittest.TestCase):
         mod = b'\xef\xbb\xbf {"skeleton": {"hash":"4.3.17","spine": "4.3.17"}, "bones":[{"name":"root"}]}'
         original = b'{"skeleton":{"spine":"3.8.9"},"bones":[{"name":"root"}]}'
         self.assertEqual(spine.for_game(mod, original), mod.replace(b' "4.3.17"', b' "3.8.9"'))
+        self.assertEqual(spine.for_game(mod, skeleton('3.8.9')), mod.replace(b' "4.3.17"', b' "3.8.9"'))
+        self.assertEqual(spine.for_game(skeleton('4.3.17'), original), skeleton('3.8.9'))
         with self.assertRaisesRegex(ValueError, 'Incompatible Spine'):
-            spine.for_game(mod, skeleton())
+            spine.for_game(b'not a skeleton', skeleton())
         with self.assertRaisesRegex(ValueError, 'Unsupported Spine'):
             spine.for_game(mod.replace(b'"bones"', b'"physics":[], "bones"'), original)
+
+    def test_same_version_keeps_the_mod_encoding_in_either_direction(self):
+        text = b'{"skeleton":{"spine":"3.8.99"},"bones":[{"name":"root"}]}'
+        binary = skeleton()
+        self.assertIs(spine.for_game(text, binary), text)
+        self.assertIs(spine.for_game(binary, text), binary)
 
     def test_atlas_regions_keep_rotation_trim_and_page(self):
         atlas = spine.read_atlas('\npage1.png\nsize: 64,32\nformat: RGBA8888\nfilter: Linear,Linear\nrepeat: none\na\n  rotate: true\n  xy: 2, 4\n  size: 10, 20\n  orig: 12, 24\n  offset: 1, 2\n  index: -1\n\npage2.png\nsize: 16,16\nb\n  rotate: 180\n  xy: 0, 0\n  size: 4, 4\n')
