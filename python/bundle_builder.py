@@ -14,6 +14,7 @@ from itertools import chain, permutations
 from pathlib import Path, PurePosixPath
 
 import UnityPy
+import spine
 from PIL import Image
 from UnityPy.enums import TextureFormat
 from stock import rgba_digest
@@ -173,7 +174,6 @@ def pixels(image):
 def model_pages(records, winners, identity):
     """Only pages whose effective atlas supplies logical dimensions are scalable.
     Atlas files with no size fall back to physical texel coordinates in Unity."""
-    from spine import read_atlas
     pages = set()
     for rec in records:
         target = rec['target'].lower()
@@ -187,7 +187,7 @@ def model_pages(records, winners, identity):
                 raw = rec['object'].read().m_Script
                 if isinstance(raw, bytes):
                     raw = raw.decode('utf-8-sig')
-            atlas = read_atlas(raw)
+            atlas = spine.read_atlas(raw)
             for i, page in enumerate(atlas['pages']):
                 if page.get('width', 0) > 0 and page.get('height', 0) > 0:
                     pages.add(target[:-6] + (f'__page{i+1}' if len(atlas['pages']) > 1 else ''))
@@ -266,6 +266,10 @@ def build_one(task):
     labels = {identity(r['object']): r['target'] for r in records}
     pages = model_pages(records, winners, identity)
     rule = task.get('quality', True)
+    def script_bytes(data):
+        script = data.m_Script
+        return script.encode('utf-8', 'surrogateescape') if isinstance(script, str) else bytes(script)
+
     def reference_scripts(target):
         name = target.lower()
         if not name.startswith(('front_', 'back_', 'build_')) or name[:-4] not in pages:
@@ -278,8 +282,7 @@ def build_one(task):
             if not rec:
                 return False
             override = winners.get(identity(rec['object']))
-            script = rec['object'].read().m_Script
-            original_bytes = script.encode('utf-8', 'surrogateescape') if isinstance(script, str) else bytes(script)
+            original_bytes = script_bytes(rec['object'].read())
             scripts[ext] = (override[1].read_bytes() if override else original_bytes, original_bytes)
         return scripts
 
@@ -336,6 +339,8 @@ def build_one(task):
         elif record["kind"] == "spine":
             data = record['object'].read()
             raw = file.read_bytes()
+            if record['target'].lower().endswith(('.skel', '.json')):
+                raw = spine.for_game(raw, script_bytes(data))
             data.m_Script = raw.decode("utf-8", "surrogateescape")
             data.save()
             expected[identity(record['object'])] = raw
@@ -388,7 +393,7 @@ def build_one(task):
             "_stats": {"originalBytes": original.stat().st_size, "outputBytes": len(encoded),
                        "objects": Counter(checked_objects[oid].type.name for oid in expected),
                        "enhancedTextures": len(enhanced_ids)},
-            "textureLayout": 7, "quality": rule, "originalHD": bool(task.get('originalHD')), "resources": changed, "logical": relative, "inputs": sorted({file.relative_to(source).as_posix() for _, file in targets}),
+            "gameSpineVersion": True, "textureLayout": 7, "quality": rule, "originalHD": bool(task.get('originalHD')), "resources": changed, "logical": relative, "inputs": sorted({file.relative_to(source).as_posix() for _, file in targets}),
             "inputFingerprint": task['inputFingerprint'], "assets": task['assets']}
 
 
@@ -818,6 +823,10 @@ def _build(request, hashes, pool):
                             for name in entry.get('resources', []))
                 if entry.get('quality', True) != quality(relative) or bool(entry.get('originalHD')) != original_hd(relative):
                     reasons[relative] = 'qualityChanged'
+                    cached = None
+                elif not entry.get('gameSpineVersion') and any(i['key'].endswith(('.skel', '.json')) for i in items):
+                    # Only bundles with skeleton overrides could have kept a Mod's version.
+                    reasons[relative] = 'spineVersionChanged'
                     cached = None
                 elif ((layout not in (3, 4, 5, 6, 7) and affected_pages) or (layout == 3 and split_chibi) or
                         (layout != 7 and model and (layout != 6 or any(

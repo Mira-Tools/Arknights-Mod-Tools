@@ -1,4 +1,4 @@
-"""Spine 3.8 skeletons and atlases, read into plain data for the preview.
+"""Arknights skeletons with the Spine 3.8 layout, and their atlases.
 
 A binary skeleton becomes the structure of Spine's JSON export (3.8), so the
 manager renders a .skel and a .json skeleton alike. Written from the export
@@ -17,6 +17,10 @@ SPACING_MODES = ('length', 'fixed', 'percent')
 ROTATE_MODES = ('tangent', 'chain', 'chainScale')
 ATTACHMENT_TYPES = ('region', 'boundingbox', 'mesh', 'linkedmesh', 'path', 'point', 'clipping')
 MAX_SKELETON = 64 * 1024 * 1024
+# Some Mods export the game's layout (two strings, then bounds) with the
+# editor version 4.3.17. A native 4.x binary has a different header and body.
+GAME_LAYOUT = re.compile(r'(?:3\.8|4\.3)(?:\.\d+)?')
+JSON_VERSION = re.compile(rb'"skeleton"\s*:\s*\{[^{}]*?"spine"\s*:\s*"(\d+\.\d+(?:\.\d+)?)"')
 
 
 class Reader:
@@ -136,7 +140,7 @@ def read_skeleton(data):
     r = Reader(data)
     hash_value = r.string()
     version = r.string() or ''
-    if not version.startswith('3.8'):
+    if not GAME_LAYOUT.fullmatch(version):
         raise ValueError(f'Unsupported Spine version {version or "?"}')
     skeleton = {'hash': hash_value, 'spine': version, 'x': r.float(), 'y': r.float(), 'width': r.float(), 'height': r.float()}
     nonessential = r.boolean()
@@ -556,22 +560,74 @@ def read_atlas(text):
     return {'pages': pages, 'regions': regions}
 
 
+def _game_timelines(value):
+    """Reject newer timeline layouts before interpreting a 4.3 tag as a game export."""
+    if 'referenceScale' in value['skeleton'] or 'physics' in value or 'constraints' in value:
+        return False
+    for animation in value.get('animations', {}).values():
+        if 'attachments' in animation or 'physics' in animation:
+            return False
+        for slot in animation.get('slots', {}).values():
+            if slot.keys() - {'attachment', 'color', 'twoColor'}:
+                return False
+        for bone in animation.get('bones', {}).values():
+            if bone.keys() - {'rotate', 'translate', 'scale', 'shear'} or any('value' in k for k in bone.get('rotate', ())):
+                return False
+    return True
+
+
 def read_json_skeleton(data):
-    """A Spine JSON skeleton, checked to be one and of version 3.8."""
+    """A JSON skeleton in the same layout as the binary reader's output."""
     if len(data) > MAX_SKELETON:
         raise ValueError('Spine skeleton is too large')
     value = json.loads(bytes(data).decode('utf-8-sig'))
     version = str(value.get('skeleton', {}).get('spine', '')) if isinstance(value, dict) else ''
-    if not version.startswith('3.8') or not isinstance(value.get('bones'), list):
+    if not GAME_LAYOUT.fullmatch(version) or not isinstance(value.get('bones'), list):
         raise ValueError(f'Unsupported Spine version {version or "?"}')
+    if version.startswith('4.') and not _game_timelines(value):
+        raise ValueError(f'Unsupported Spine timeline layout {version}')
     return value
 
 
-def is_binary_skeleton(data):
-    """Whether bytes start like a binary Spine 3.x skeleton (hash then version)."""
+def _header(data):
+    """Version and its byte range. JSON can be stored under a .skel name."""
+    head = data[:4096]
+    if head.removeprefix(b'\xef\xbb\xbf').lstrip().startswith(b'{'):
+        match = JSON_VERSION.search(head)
+        return (match[1].decode('ascii'), True, *match.span(1)) if match else None
     try:
-        r = Reader(data[:256])
+        r = Reader(head)
         r.string()
-        return re.fullmatch(r'3\.\d+\.\d+', r.string() or '') is not None
+        start = r.position
+        version = r.string() or ''
+        if re.fullmatch(r'\d+\.\d+(?:\.\d+)?', version):
+            return version, False, start, r.position
     except ValueError:
-        return False
+        pass
+    return None
+
+
+def is_binary_skeleton(data):
+    header = _header(data)
+    return bool(header and not header[1] and (header[0].startswith('3.') or GAME_LAYOUT.fullmatch(header[0])))
+
+
+def for_game(data, original):
+    """Match this TextAsset's pristine version only after validating the incoming layout."""
+    target = _header(original)
+    if not target:
+        return data
+    source = _header(data)
+    if not source or source[1] != target[1]:
+        raise ValueError(f'Incompatible Spine format for game version {target[0]}')
+    version, is_json, start, end = source
+    if version == target[0]:
+        return data
+    if not GAME_LAYOUT.fullmatch(target[0]):
+        raise ValueError(f'Unsupported Spine conversion {version} -> {target[0]}')
+    read = read_json_skeleton if is_json else read_skeleton
+    read(data)
+    if target[0].startswith('4.'):
+        read(original)
+    # Include the length prefix in binary. Keep the Mod hash, all keys and JSON formatting.
+    return data[:start] + original[target[2]:target[3]] + data[end:]

@@ -67,6 +67,23 @@ def spine_library(root, names):
 
 
 class ScopedReload(unittest.TestCase):
+    def test_only_legacy_skeleton_overrides_need_a_new_build(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get('QAQR_TEST_TMP')) as directory:
+            root = Path(directory)
+            game, source, records, _, rebuilt = spine_library(root, ('a', 'b'))
+            output = root / 'work/PC-Bundles'
+            request = dict(source=str(source), gamePath=str(game), output=str(output))
+            with patch('bundle_builder.bundle_records', records), patch('bundle_builder.UnityPy.load', lambda data: FakeEnv(json.loads(data))):
+                first = build_bundles(request)
+                legacy = next(entry for entry in first['bundles'] if entry['logical'] == 'skinpack/a.ab')
+                del legacy['gameSpineVersion']
+                (output / 'bundle-index.json').write_text(json.dumps({'schemaVersion': 1, 'bundles': first['bundles']}))
+                (output / 'bundle-index.partial.jsonl').unlink()
+                rebuilt.clear()
+                updated = build_bundles(request)
+                self.assertEqual((rebuilt, updated['reusedBundleCount']), (['a.ab'], 1))
+                self.assertEqual(updated['rebuildReasons'], {'spineVersionChanged': 1})
+
     def test_import_probe_reads_managed_bindings_without_writing(self):
         with tempfile.TemporaryDirectory(dir=os.environ.get('QAQR_TEST_TMP')) as directory:
             root = Path(directory)
