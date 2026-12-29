@@ -79,8 +79,12 @@ if (/AudioClipConverter/.test(fs.readFileSync(exportFile, 'utf8'))) throw Error(
 const workerEnv = { ...process.env, PYTHONPATH: [staged, packages].join(path.delimiter), PYINSTALLER_CONFIG_DIR: path.join(root, '.cache/pyinstaller') };
 try { run(python, ['-c', 'import _brotli, lz4.block, PIL.Image, texture2ddecoder'], { env: workerEnv }); }
 catch { throw Error('Python native dependencies do not match the build interpreter. Set QAQR_PYTHON to the interpreter used for QAQR_PY_PACKAGES, or install the pinned requirements for this interpreter.'); }
-const excluded = ['fmod_toolkit', 'pyfmodex', 'UnityPy.export.AudioClipConverter', 'tkinter', 'numpy', 'pandas', 'openpyxl', 'lxml', 'scipy', 'matplotlib'];
-console.log(run(python, ['-m', 'PyInstaller', '--noconfirm', '--clean', '--onedir', '--name', 'ArknightsTools', '--distpath', dist, '--workpath', path.join(build, 'python-freeze'), '--specpath', build, '--paths', staged, '--paths', packages, '--collect-all', 'UnityPy', '--collect-all', 'texture2ddecoder', '--collect-data', 'archspec', '--add-binary', path.join(objects, 'SpineScale.dll') + path.delimiter + '.', '--add-data', path.join(root, 'python/android_stock.bin') + path.delimiter + '.', '--add-data', path.join(root, 'python/vorbis_setups.bin') + path.delimiter + '.', ...excluded.flatMap(name => ['--exclude-module', name]), 'python/worker.py'], { env: workerEnv }));
+const excluded = [
+  'fmod_toolkit', 'pyfmodex', 'UnityPy.export.AudioClipConverter', 'tkinter', 'numpy', 'pandas', 'openpyxl', 'lxml', 'scipy', 'matplotlib',
+  // The worker accepts PNG textures. Its Pillow drawing calls only fill masks.
+  'PIL.AvifImagePlugin', 'PIL._avif', 'PIL._imagingft', 'PIL._imagingtk',
+];
+console.log(run(python, ['-m', 'PyInstaller', '--noconfirm', '--clean', '--onedir', '--name', 'ArknightsTools', '--distpath', dist, '--workpath', path.join(build, 'python-freeze'), '--specpath', build, '--paths', staged, '--paths', packages, '--collect-submodules', 'UnityPy', '--collect-data', 'UnityPy', '--collect-all', 'texture2ddecoder', '--collect-data', 'archspec', '--add-binary', path.join(objects, 'SpineScale.dll') + path.delimiter + '.', '--add-data', path.join(root, 'python/android_stock.bin') + path.delimiter + '.', '--add-data', path.join(root, 'python/vorbis_setups.bin') + path.delimiter + '.', ...excluded.flatMap(name => ['--exclude-module', name]), 'python/worker.py'], { env: workerEnv }));
 if (process.env.GITHUB_ACTIONS !== 'true') {
   const smokeRoot = path.join(build, 'worker-smoke'); fresh(smokeRoot);
   const workerSmoke = spawnSync(path.join(dist, 'ArknightsTools/ArknightsTools.exe'), [], { cwd: root, windowsHide: true, encoding: 'utf8', input: JSON.stringify({ source: smokeRoot }), timeout: 30000 });
@@ -103,6 +107,7 @@ for (const entry of fs.readdirSync(dist, { recursive: true, withFileTypes: true 
   const file = path.join(entry.parentPath, entry.name), relative = path.relative(dist, file).split(path.sep).join('/');
   if (relative === 'component.json') continue;
   if (/fmod|M4ALauncher|Bootstrapper\.dll/i.test(relative)) throw Error('Opaque or unused audio binary in output: ' + relative);
+  if (/\/PIL\/_(avif|imagingft|imagingtk)\./i.test(relative)) throw Error('Unused Pillow backend in output: ' + relative);
   inventory[relative] = hash(file);
 }
 fs.writeFileSync(path.join(dist, 'component.json'), JSON.stringify({ schemaVersion: 1, protocol: 1, source: pins.repository, sourceCommit, sourceDirty, dependencies, buildStatus: 'compiled', gameRuntimeValidated: false, capabilities: ['current-pc-bundle-rebuild', 'incremental-bundle-validation-v1', 'manifest-error-v1', 'incremental-bundle-build-v8', 'texture-hd-v1', 'in-place-bundle-build-v1', 'assetbundle-file-redirection', 'single-mod-reload-v2', 'multi-mod-reload-v1', 'aspect-window-resize-v1', 'raw-mouse-coalesce-v1', 'binding-check-v1', 'partial-bindings-v1', 'matching-bundle-files-v1', 'content-preview-v1', 'preview-serve-v1', 'preview-operator-parts-v1', 'resource-names-v1'], files: inventory }, null, 2));

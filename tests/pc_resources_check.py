@@ -24,7 +24,17 @@ def verify(game, output, audit_dynamic=True):
     scratch = Path(tempfile.mkdtemp(prefix='pc-layout-', dir=output))
     originals = dict(current_bundles(roots, {'char_2025_shu', 'char_1035_wisdel', 'char_003_kalts', 'char_124_kroos', 'char_2014_nian'}))
     before = {name: digest(file) for name, file in originals.items()}
-    assert 'PersistentData' in originals['skinpack/char_2025_shu.ab'].parts
+    # The client may now ship the same skin pack in the installation. Check
+    # the actual selected bytes against the current listing in either case.
+    skin_name = 'skinpack/char_2025_shu.ab'
+    current = next(row for root in roots if (root / 'hot_update_list.json').is_file()
+                   for row in json.loads((root / 'hot_update_list.json').read_bytes())['abInfos']
+                   if row.get('name') == skin_name)
+    selected_file = originals[skin_name]
+    assert selected_file.stat().st_size == int(current['abSize'])
+    assert hashlib.md5(selected_file.read_bytes()).hexdigest() == current['md5'].lower()
+    if (roots[0] / skin_name).is_file():
+        assert selected_file == roots[0] / skin_name
     assert 'arts/dynchars/char_2025_shu_nlc#1.ab' in originals
     assert 'arts/dynchars/char_2025_shu_2.ab' in originals
     changes = [
@@ -76,7 +86,8 @@ def verify(game, output, audit_dynamic=True):
     assert len(read_bindings(scratch / 'selected')) == 1
     result_selected = build_bundles({'source': str(scratch / 'selected'), 'gamePath': str(game), 'output': str(scratch / 'selected-rebuilt')})
     assert result_selected['bundleCount'] == 1 and result_selected['resourceCount'] == 1
-    # Streaming failure must leave no output or temporary package tree.
+    # In-place builds retain completed bundles for a retry. A failed build
+    # must not publish a launchable manifest or leave a temporary package.
     broken = scratch / 'broken-resources'
     shutil.copytree(scratch / 'enabled/spring', broken)
     (broken / 'illust_char_2025_shu_nian#11.png').write_bytes(b'invalid PNG')
@@ -86,7 +97,15 @@ def verify(game, output, audit_dynamic=True):
         raise AssertionError('Corrupt image was accepted')
     except (ValueError, OSError):
         pass
-    assert not failed_output.exists() and not list(scratch.glob('.qaqr-bundles-*'))
+    assert not (failed_output / 'manifest.tsv').exists() and not list(scratch.glob('.qaqr-bundles-*'))
+    partial = failed_output / 'bundle-index.partial.jsonl'
+    completed = [json.loads(line) for line in partial.read_text(encoding='utf-8').splitlines() if line]
+    for entry in completed:
+        assert digest(failed_output / entry['replacement']) == entry['replacementSha256']
+    shutil.copyfile(scratch / 'enabled/spring/illust_char_2025_shu_nian#11.png', broken / 'illust_char_2025_shu_nian#11.png')
+    resumed = build_bundles({'source': str(broken), 'gamePath': str(game), 'output': str(failed_output)})
+    assert resumed['bundleCount'] == 2 and resumed['reusedBundleCount'] == len(completed)
+    assert (failed_output / 'manifest.tsv').is_file()
 
     loose = scratch / 'legacy-multipage'
     loose.mkdir()

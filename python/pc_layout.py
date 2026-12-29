@@ -1,11 +1,13 @@
 """PC resource paths, with downloaded bundles taking precedence over install data."""
 import json
+import mmap
 import os
 import re
 import stat
 import struct
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
+from story_portraits import operator_id
 
 RESOURCE_MANIFEST = '.qaqr-resources.json'
 HOT_UPDATE_LIST = 'hot_update_list.json'
@@ -30,33 +32,58 @@ def logical_stem(file):
 def _listing(root_value):
     """Version, physical names, manifest name and file identities for a readable list."""
     try:
-        data = json.loads((Path(root_value) / HOT_UPDATE_LIST).read_text(encoding='utf-8'))
+        data = json.loads((Path(root_value) / HOT_UPDATE_LIST).read_bytes())
+        if not isinstance(data['abInfos'], list) or type(data['versionId']) not in (str, int):
+            return None
         names, revisions = {}, {}
         for info in data['abInfos']:
-            name = info['name']
-            if name.lower().endswith('.ab'):
-                key = logical_path(name).casefold()
-                names[key] = name.casefold()
-                if info.get('hash'):
-                    revisions[key] = info['hash'], info.get('md5'), info.get('abSize')
+            name = info.get('name') if isinstance(info, dict) else None
+            if not isinstance(name, str) or not name.lower().endswith('.ab'):
+                continue
+            name = name.replace('\\', '/').casefold()
+            if ':' in name or any(not part or part.endswith((' ', '.')) for part in name.split('/')):
+                continue
+            key = logical_path(name)
+            names[key] = name
+            if isinstance(info.get('hash'), str) and info['hash']:
+                size = info.get('abSize')
+                if isinstance(size, str) and size.isascii() and size.isdigit() and len(size) <= 19:
+                    size = int(size)
+                revisions[key] = info['hash'], info.get('md5'), size
+            else:
+                revisions.pop(key, None)
         manifest = data.get('manifestName')
-        if not isinstance(manifest, str) or not re.fullmatch(r'[0-9a-f]{32}\.idx', manifest):
+        if not isinstance(manifest, str) or not re.fullmatch(r'[0-9a-f]{32}\.idx', manifest, re.I):
             manifest = None
         return str(data['versionId']), names, manifest, revisions
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
 
 
+def _older(left, right):
+    # Standard version ids are fixed-width timestamps. A numeric build
+    # counter can grow by a digit between the installed and downloaded lists.
+    if left.isascii() and right.isascii() and left.isdigit() and right.isdigit():
+        a, b = left.lstrip('0'), right.lstrip('0')
+        return (len(a), a) < (len(b), b)
+    return left < right
+
+
 def game_version(roots):
     """The newest hot update list version among the roots in use, or ''."""
-    return max((listing[0] for listing in map(_listing, map(str, roots)) if listing), default='')
+    version = ''
+    for root in roots:
+        listing = _listing(str(root))
+        if listing and _older(version, listing[0]):
+            version = listing[0]
+    return version
 
 
-def read_manifest(data):
+def read_manifest(data, operators_only=False):
     """Bundle asset paths from the game's resource manifest (Torappu
     ResourceManifest, a FlatBuffer after a 128-byte signature): each logical
     bundle with the asset paths it holds."""
-    buf = memoryview(data)[128:]
+    buf = data
     def u32(position):
         return struct.unpack_from('<I', buf, position)[0]
     def field(table, slot):
@@ -79,8 +106,11 @@ def read_manifest(data):
         if end > len(buf):
             raise ValueError('Truncated manifest table vector')
         return (at + offset for at, (offset,) in zip(range(start, end, 4), struct.iter_unpack('<I', buf[start:end])))
-    root = u32(0)
+    root = 128 + u32(128)
     bundles = [string(table, 0) for table in tables(root, 1)]
+    if operators_only:
+        prefixes = ('chararts/', 'skinpack/', 'arts/dynchars/', 'avg/characters/')
+        bundles = [name if name and name.lower().startswith(prefixes) else None for name in bundles]
     assets = {}
     # Asset rows share a handful of vtables. Read each layout once and resolve
     # each owning bundle on its first appearance, preserving asset and bundle order.
@@ -96,10 +126,12 @@ def read_manifest(data):
         if not name:
             continue
         index = signed(buf, table + owner)[0] if owner else 0
+        if not 0 <= index < len(bundles) or not bundles[index]:
+            continue
         at = table + name
         at += u32(at)
         path = bytes(buf[at + 4:at + 4 + u32(at)]).decode('utf-8')
-        if not path or not 0 <= index < len(bundles) or not bundles[index]:
+        if not path:
             continue
         if paths[index] is None:
             logical = logical_path(bundles[index])
@@ -108,38 +140,63 @@ def read_manifest(data):
     return assets
 
 
-@lru_cache(maxsize=4)
-def _manifest(root_value):
+def _read_manifest(root_value, operators_only=False):
     listing = _listing(root_value)
     if not listing or not listing[2]:
         return None
     try:
         file = checked_file(Path(root_value), listing[2])
-        if file.stat().st_size > 256 * 1024 * 1024:
-            return None
-        return read_manifest(file.read_bytes())
+        with file.open('rb') as source:
+            if not 136 <= os.fstat(source.fileno()).st_size <= 256 * 1024 * 1024:
+                return None
+            with mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                return read_manifest(data, operators_only)
     except (OSError, ValueError, struct.error, UnicodeDecodeError, IndexError):
         return None  # Without it, bundles are only found by name.
 
 
-def bundle_assets(roots):
+@lru_cache(maxsize=4)
+def _manifest(root_value):
+    return _read_manifest(root_value)
+
+
+def bundle_assets(roots, *, operators_only=False):
     """Each logical bundle in the game's current manifest, by its casefolded
     path, as (logical path, asset paths); None without a readable manifest."""
+    wanted = None
     for root in roots:
-        manifest = _manifest(str(root))
+        listing = _listing(str(root))
+        name = listing[2] if listing else None
+        if not name:
+            continue
+        wanted = wanted or name.casefold()
+        if name.casefold() != wanted:
+            continue  # A pending manifest must not expose the previous version's bindings.
+        manifest = _read_manifest(str(root), True) if operators_only else _manifest(str(root))
         if manifest is not None:
             return manifest
+        if not operators_only:
+            _manifest.cache_clear()
     return None
 
 
 def operator_parts(game_path):
     """Index parts from the current manifest once, without unpacking any AB."""
-    assets = bundle_assets(game_roots(game_path)) or {}
+    parts = _operator_parts(game_path)
+    if not parts:
+        _operator_parts.cache_clear()  # The current manifest may still be downloading.
+    return parts
+
+
+@lru_cache(maxsize=1)
+def _operator_parts(game_path):
+    assets = bundle_assets(game_roots(game_path), operators_only=True) or {}
     result = {}
     for bundle, (_, paths) in assets.items():
-        story = re.fullmatch(r'avg/characters/avg_(\d+_[a-z0-9]+)_.*\.ab', bundle)
-        if story:
-            result.setdefault('char_'+story[1], set()).add(bundle)
+        if bundle.startswith('avg/characters/') and bundle.endswith('.ab'):
+            owner = operator_id(bundle.rsplit('/', 1)[-1][:-3])
+            if owner:
+                result.setdefault(owner, set()).add(bundle)
             continue
         match = re.fullmatch(r'(chararts|skinpack|arts/dynchars)/(char_\d+_[a-z0-9]+)(.*?)\.ab', bundle)
         if not match:
@@ -185,16 +242,32 @@ def relocations(roots, bundles, remembered):
     current = bundle_assets(roots)
     if not current:
         return {}
-    owner = {path.casefold(): logical for logical, paths in current.values() for path in paths}
-    moved = {}
+    missing = {}
+    wanted = set()
     for bundle in bundles:
-        if bundle.casefold() in current:
+        key = bundle.casefold()
+        if key in current:
             continue
-        paths = {path.casefold() for path in remembered.get(bundle.casefold(), ())}
+        paths = frozenset(path.casefold() for path in remembered.get(key, ()))
+        if paths:
+            missing[bundle] = paths
+            wanted.update(paths)
+    if not wanted:
+        return {}
+    # Usually the entire library is still in place. Even after a repack, only
+    # retain owners for the assets we actually need. A shared path is ambiguous.
+    owner = {}
+    for logical, paths in current.values():
+        for path in paths:
+            key = path.casefold()
+            if key in wanted and owner.setdefault(key, logical) != logical:
+                owner[key] = None
+    moved = {}
+    for bundle, paths in missing.items():
         # Assets the update removed are left to the resource checks that follow.
         targets = {owner[path] for path in paths if path in owner}
-        if len(targets) == 1:
-            moved[bundle] = (next(iter(targets)), frozenset(paths))
+        if len(targets) == 1 and None not in targets:
+            moved[bundle] = (next(iter(targets)), paths)
     return moved
 
 
@@ -210,7 +283,7 @@ def _superseded(roots, root, key, listing):
     # abSize is the unpacked file length. totalSize can differ with compression.
     _, md5, size = wanted
     return not (isinstance(md5, str) and md5 and isinstance(stored[1], str) and md5.lower() == stored[1].lower()
-                and isinstance(size, int) and size > 0 and size == stored[2])
+                and type(size) is int and type(stored[2]) is int and size > 0 and size == stored[2])
 
 
 def _listed(root, relative, roots):
@@ -272,7 +345,7 @@ def game_roots(game_path):
     downloaded, installed = data / 'PersistentData/Bundles', data / 'StreamingAssets/AB/Windows'
     # Downloads from before a game update are what the game replaces, not what it loads.
     old, new = _listing(str(downloaded)), _listing(str(installed))
-    if old and new and old[0] < new[0]:
+    if old and new and _older(old[0], new[0]):
         return [installed]
     return [downloaded, installed]
 
@@ -286,17 +359,37 @@ def character_hints(request):
 
 @lru_cache(maxsize=4)
 def _bundle_index(root_values):
-    # Keep complete logical paths; a basename alone may identify audio, art and
-    # battle packages simultaneously. PersistentData wins for the same path.
-    found = {}
-    roots = tuple(map(Path, root_values))
-    for root in roots:
-        if root.is_dir():
-            for file in root.rglob('*.ab'):
-                relative = file.relative_to(root).as_posix()
-                if _listed(root, relative, roots):
-                    found.setdefault(logical_path(relative).casefold(), (logical_path(relative), file))
-    return tuple(found.values())
+    """Index names, not file availability. Downloads can finish between requests."""
+    by_name = {}
+    for value in root_values:
+        listing = _listing(value)
+        root = Path(value)
+        if listing is not None:
+            names = listing[1]
+        elif root.is_dir():
+            names = (file.relative_to(root).as_posix() for file in root.rglob('*.ab'))
+        else:
+            continue
+        for name in names:
+            key = name if listing else logical_path(name).casefold()
+            # For a root without a list, keep the actual, possibly tagged, name.
+            by_name.setdefault(key.rsplit('/', 1)[-1], []).append((root, name))
+    return by_name
+
+
+@lru_cache(maxsize=4)
+def _character_bundles(root_value):
+    """Only full paths under the character folders, never a basename match."""
+    by_id = {}
+    listing = _listing(root_value)
+    if listing is not None:
+        for logical in listing[1]:
+            parent, _, name = logical.rpartition('/')
+            if parent not in CHARACTER_DIRS and not parent.startswith('refs/fx/texture/overseas/'):
+                continue
+            for identity in CHARACTER.findall(name):
+                by_id.setdefault(identity, []).append(logical)
+    return by_id
 
 
 def clear_game_cache():
@@ -304,33 +397,62 @@ def clear_game_cache():
     _listing.cache_clear()
     _manifest.cache_clear()
     _bundle_index.cache_clear()
+    _character_bundles.cache_clear()
+    _operator_parts.cache_clear()
 
 
 def requested_bundles(roots, requested):
     found = {}
     unresolved = []
+
+    def locate(value):
+        for root in roots:
+            file = _current_file(root, value, roots)
+            if file:
+                return value, file
+        return None
+
     for value in requested:
         if not isinstance(value, str) or not value.lower().endswith('.ab'):
             continue
         value = logical_path(relative_path(value))
-        for root in roots:
-            file = _current_file(root, value, roots)
-            if file:
-                found[value.casefold()] = (value, file)
+        pair = locate(value)
+        if pair:
+            found[value.casefold()] = pair
+            continue
+        # An archive often adds a wrapper directory. Prefer the longest complete
+        # listed path, even if its current revision is still downloading.
+        key = value.casefold()
+        listings = [_listing(str(root)) for root in roots]
+        if any(listing and key in listing[1] for listing in listings):
+            continue
+        if any(not listing and root.is_dir() for root, listing in zip(roots, listings)):
+            unresolved.append(value)
+            continue
+        while '/' in key:
+            key = key.split('/', 1)[1]
+            if any(listing and key in listing[1] for listing in listings):
+                pair = locate(key)
+                if pair:
+                    found[key] = pair
                 break
         else:
-            # A known but not yet downloaded skinpack must not match chararts by basename.
-            if not any(listing and value.casefold() in listing[1] for listing in map(_listing, map(str, roots))):
-                unresolved.append(value)
+            unresolved.append(value)
     if not unresolved:
         return list(found.values())
-    indexed = _bundle_index(tuple(str(root) for root in roots))
-    by_name = {}
-    for relative, file in indexed:
-        by_name.setdefault(PurePosixPath(relative).name.casefold(), []).append((relative, file))
+    by_name = _bundle_index(tuple(str(root) for root in roots))
     for value in unresolved:
         value = value.casefold()
-        candidates = by_name.get(PurePosixPath(value).name, [])
+        available = {}
+        folder = value.rpartition('/')[0].rsplit('/', 1)[-1]
+        for root, name in by_name.get(value.rsplit('/', 1)[-1], ()):
+            logical = logical_path(name)
+            key = logical.casefold()
+            if folder in ('skinpack', 'chararts', 'charpack', 'npcpack', 'dynchars') and folder != key.rpartition('/')[0].rsplit('/', 1)[-1]:
+                continue
+            if key not in available and (file := _current_file(root, name, roots)):
+                available[key] = (logical, file)
+        candidates = list(available.values())
         exact = [item for item in candidates if value == item[0].casefold() or value.endswith('/' + item[0].casefold())]
         if len(exact) == 1:
             candidates = exact
@@ -347,8 +469,6 @@ def requested_bundles(roots, requested):
             candidates = [item for item in candidates if score(item) == best]
         if len(candidates) == 1:
             relative, file = candidates[0]
-            root = next(root for root in roots if file.is_relative_to(root))
-            checked_file(root, file.relative_to(root).as_posix())
             found[relative.casefold()] = (relative, file)
     return list(found.values())
 
@@ -359,7 +479,14 @@ def current_bundles(roots, ids, requested=()):
     requested = set(requested)
     found = {relative.casefold(): (relative, file) for relative, file in requested_bundles(roots, requested)}
     for root in roots:
-        for category in CHARACTER_DIRS if ids else ():
+        listed = _listing(str(root)) if ids else None
+        if listed:
+            by_id = _character_bundles(str(root))
+            for identity in ids:
+                for logical in by_id.get(identity, ()):
+                    if logical not in found and (file := _current_file(root, logical, roots)):
+                        found[logical] = (logical, file)
+        for category in CHARACTER_DIRS if ids and not listed else ():
             directory = checked_file(root, category)
             if not directory.is_dir():
                 continue

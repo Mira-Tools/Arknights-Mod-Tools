@@ -14,6 +14,9 @@ AudioClipConverter import is already excluded. No build-time source patch is
 applied. AudioClipConverter, fmod_toolkit and pyfmodex are excluded
 from the frozen worker, and the output inventory rejects FMOD and legacy M4A
 binaries. This build supports image and Spine conversion, not AudioClip decoding.
+The frozen worker includes UnityPy modules and type data without shipping a
+second source tree. Texture conversion uses PNG. Pillow's AVIF, FreeType and
+Tk backends are excluded.
 
 The Python packages are open-source libraries with pinned versions; their license
 notices are copied into the distribution. The Windows platform and its normal
@@ -40,6 +43,11 @@ than the installed one: after a game update the game replaces them instead of
 loading them. A root's list names its current files. Bundles are identified by
 logical path, without the content tag the game adds to most file names since
 26-11-22 (`avatar_hub.ac3494.ab` is `avatar_hub.ab`).
+Wrapped paths and operator lookups use these lists first. Only roots without
+a list need directory discovery. A new download with a different distribution
+hash can reuse the installed file when both lists give the same nonempty MD5
+and positive unpacked size. Missing manifest downloads are retried without
+using another version's asset map.
 
 The game's resource manifest (the `.idx` its list names: a FlatBuffer after a
 128-byte signature) gives the asset paths each bundle holds, the same paths as
@@ -49,8 +57,9 @@ conversions write them to `.qaqr-resources.json` (`bundleAssets`). When a Mod's
 bundle is gone, those paths, or a manifest the game kept from before the update,
 lead to the one bundle that now holds them. That bundle is then also read as the
 former one: only the objects those assets load, named after the former bundle,
-so Mod files keep their names. Assets scattered over several bundles are not
-followed. Discovery covers `chararts`, `skinpack`, `charpack`,
+so Mod files keep their names. Only missing bundles need an owner search.
+An asset shared by multiple bundles or a set split between bundles cannot
+establish a unique destination. Discovery covers `chararts`, `skinpack`, `charpack`,
 `arts/dynchars` (including outfit suffixes), and operator texture dependencies.
 Dynamic portraits, entrances, special illustrations and multiple atlas pages
 follow their actual prefab, skeleton and material references. Same-named assets

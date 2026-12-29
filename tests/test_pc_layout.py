@@ -5,6 +5,63 @@ import json
 from manifest_fixture import write_root
 from pc_layout import bundle_assets,current_bundles,earlier_bundle_assets,game_roots,relocations,requested_bundles,_bundle_index,_listing,_manifest
 class Paths(unittest.TestCase):
+ def test_wrapped_lists_tolerate_extra_rows_and_do_not_walk_the_game(self):
+  from unittest.mock import patch
+  import pc_layout
+  root=self.roots[1]
+  name='chararts/char_002_amiya.abcdef.ab'
+  other='skinpack/char_007_test.ab'
+  original=self.file(root,name)
+  rows=[None,17,{}, {'name':name,'hash':'x','abSize':'4'}, {'name':other,'abSize':'?'}]
+  data={'extra':{'versionId':'stale'},'abInfos':rows,'versionId':'26-12-23'}
+  (root/'hot_update_list.json').write_text(json.dumps(data),encoding='utf-8-sig')
+  with patch.object(Path,'rglob',side_effect=AssertionError('full directory scan')), \
+       patch.object(Path,'glob',side_effect=AssertionError('character folder scan')):
+   self.assertEqual(pc_layout.game_version(self.roots),'26-12-23')
+   self.assertEqual(requested_bundles(self.roots,['pack/chararts/char_002_amiya.ab']),[('chararts/char_002_amiya.ab',original)])
+   self.assertEqual(requested_bundles(self.roots,['pack/skinpack/char_002_amiya.ab']),[])
+   self.assertEqual(current_bundles(self.roots,{'char_002_amiya'}),[('chararts/char_002_amiya.ab',original)])
+   self.assertEqual(requested_bundles(self.roots,['char_007_test.ab']),[])
+   downloaded=self.file(root,other)
+   self.assertEqual(requested_bundles(self.roots,['char_007_test.ab']),[(other,downloaded)])
+ def test_tagged_fallback_without_a_list_uses_the_real_filename(self):
+  original=self.file(self.roots[1],'avg/imgs/cg.abcdef.ab')
+  self.assertEqual(requested_bundles(self.roots,['wrapper/imgs/cg.ab']),[('avg/imgs/cg.ab',original)])
+ def test_numeric_revision_and_pending_manifest_do_not_fall_back_to_older_bindings(self):
+  from pc_layout import game_version,operator_parts,clear_game_cache
+  self.addCleanup(clear_game_cache)
+  exe=self.root/'Arknights.exe';exe.write_bytes(b'')
+  data=self.root/'Arknights_Data'
+  installed=data/'StreamingAssets/AB/Windows';download=data/'PersistentData/Bundles'
+  write_root(installed,9,['avg/characters/avg_1_old_1.ab'],[('old',0)],files=False)
+  write_root(download,10,['avg/characters/avg_1_new_1.ab'],[('new',0)],files=False)
+  file=download/'hot_update_list.json';listing=json.loads(file.read_bytes())
+  manifest=download/listing['manifestName'];listing['manifestName']='a'*32+'.idx'
+  file.write_text(json.dumps(listing),encoding='utf-8')
+  self.assertEqual(game_version(game_roots(str(exe))),'10')
+  self.assertEqual(operator_parts(str(exe)),{})
+  manifest.rename(download/listing['manifestName'])
+  self.assertEqual(operator_parts(str(exe)),{'char_1_new':['avg/characters/avg_1_new_1.ab']})
+ def test_unchanged_bundles_skip_asset_lookup_and_shared_assets_are_ambiguous(self):
+  from unittest.mock import patch
+  class NoScan(dict):
+   def values(self):raise AssertionError('full asset scan')
+  with patch('pc_layout.bundle_assets',return_value=NoScan({'a.ab':('a.ab',['same'])})):
+   self.assertEqual(relocations(self.roots,['a.ab'],{'a.ab':['same']}),{})
+  write_root(self.roots[1],'26-12-26',['a.ab','b.ab'],[('same',0),('Same',1)],files=False)
+  self.assertEqual(relocations(self.roots,['old.ab'],{'old.ab':['same']}),{})
+ def test_operator_index_uses_story_aliases_and_only_prefabs(self):
+  from pc_layout import operator_parts,clear_game_cache
+  self.addCleanup(clear_game_cache)
+  exe=self.root/'Arknights.exe';exe.write_bytes(b'')
+  root=self.root/'Arknights_Data/StreamingAssets/AB/Windows'
+  story='avg/characters/avgnew_char_1013_spchen_1.ab'
+  write_root(root,'1',[story,'ui/noise.ab','chararts/char_1013_chen2.ab'],
+             [('actor',0),('irrelevant',1),('illust_char_1013_chen2_2.prefab',2)],files=False)
+  self.assertEqual(operator_parts(str(exe)),{'char_1013_chen2':[story,'chararts/char_1013_chen2.ab::illustration::char_1013_chen2_2']})
+  write_root(root,'2',['avg/characters/avg_007_closre_2.ab'],[('next',0)],files=False)
+  clear_game_cache()
+  self.assertEqual(operator_parts(str(exe)),{'char_4228_closur':['avg/characters/avg_007_closre_2.ab']})
  def test_multiple_files_of_one_logical_bundle_keep_manifest_order(self):
   write_root(self.roots[1],'26-12-26',['ui/demo.abcdef.ab','ui/demo.123456.ab','ui/other.ab'],
              [('first',1),('second',2),('third',0),('fourth',1)],files=False)

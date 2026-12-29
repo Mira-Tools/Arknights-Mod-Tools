@@ -639,14 +639,33 @@ def _build(request, hashes, pool):
     # game kept from before the update, lead to the bundle that holds them now.
     # It is read as the bundle the Mod was made for, so Mod files keep their names.
     current_assets = bundle_assets(roots) or {}
-    remembered = {key: paths for key, (_, paths) in earlier_bundle_assets(roots).items()}
-    for entries in cache.values():
-        for entry, _ in entries:
-            if isinstance(entry.get('assets'), dict):
-                remembered.update((str(key).casefold(), paths) for key, paths in entry['assets'].items() if isinstance(paths, list))
-    all_bindings = [*bindings.values(), *(binding for _, found, _ in scope_sources for binding in found.values())]
-    remembered.update((binding['bundle'].casefold(), binding['assets']) for binding in all_bindings if binding.get('assets'))
-    moved = relocations(roots, {binding['bundle'] for binding in all_bindings}, remembered)
+    missing = set()
+    remembered = {}
+    if current_assets:
+        for group in [bindings, *(found for _, found, _ in scope_sources)]:
+            for binding in group.values():
+                key = binding['bundle'].casefold()
+                if key not in current_assets:
+                    missing.add(binding['bundle'])
+                    if binding.get('assets'):
+                        remembered[key] = binding['assets']
+    if missing:
+        # Prefer explicit bindings, then the last cached evidence, then the
+        # old game's manifest. Don't load that whole manifest for a normal launch.
+        needed = {name.casefold() for name in missing} - remembered.keys()
+        if needed:
+            for entries in cache.values():
+                for entry, _ in entries:
+                    if isinstance(entry.get('assets'), dict):
+                        for key, paths in entry['assets'].items():
+                            if key.casefold() in needed and isinstance(paths, list):
+                                remembered[key.casefold()] = paths
+            if needed - remembered.keys():
+                earlier = earlier_bundle_assets(roots)
+                for key in needed - remembered.keys():
+                    if key in earlier:
+                        remembered[key] = earlier[key][1]
+    moved = relocations(roots, missing, remembered) if missing else {}
     aliases = {}
     for bundle, (target, paths) in moved.items():
         alias = (PurePosixPath(bundle).stem, paths)
