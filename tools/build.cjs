@@ -68,6 +68,10 @@ if (process.argv.includes('--test')) {
   console.log(run(path.join(objects, 'RuntimeTests.exe'), [path.join(build, 'runtime-test-' + Date.now())], { timeout: 60000 }));
   compile(['../native/window.cpp', '../tests/window_tests.cpp'], [...common, '/Fenative/WindowTests.exe', '/link', '/Brepro']);
   console.log(run(path.join(objects, 'WindowTests.exe'), [], { timeout: 30000 }));
+  const game = path.join(build, 'window-stand-in'); fresh(game);
+  compile(['../tests/window_engine.cpp'], [...common, '/LD', '/Fewindow-stand-in/UnityPlayer.dll', '/link', '/Brepro']);
+  compile(['../tests/window_host.cpp'], [...common, '/Fewindow-stand-in/Arknights.exe', '/link', '/Brepro', 'window-stand-in/UnityPlayer.lib']);
+  console.log(run(path.join(game, 'Arknights.exe'), [path.join(build, 'window-test-' + Date.now()), path.join(dist, 'loader/ArkRuntime.dll')], { timeout: 40000 }));
   compile(['../native/input.cpp', '../tests/input_tests.cpp'], [...common, '/Fenative/InputTests.exe', '/link', '/Brepro']);
   console.log(run(path.join(objects, 'InputTests.exe'), [], { timeout: 30000 }));
 }

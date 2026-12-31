@@ -1,4 +1,5 @@
 #include "input.hpp"
+#include "imports.hpp"
 #include <algorithm>
 #include <atomic>
 #include <climits>
@@ -238,39 +239,6 @@ BOOL WINAPI pacedPeek(LPMSG message, HWND window, UINT first, UINT last, UINT re
     return result;
 }
 
-IMAGE_THUNK_DATA* importSlot(HMODULE module, const char* library, const char* function) {
-    const auto base = reinterpret_cast<BYTE*>(module);
-    const auto dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-    if (!base || dos->e_magic != IMAGE_DOS_SIGNATURE) return nullptr;
-    const auto nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) return nullptr;
-    const auto& directory = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    if (!directory.VirtualAddress) return nullptr;
-    for (auto entry = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + directory.VirtualAddress); entry->Name; ++entry) {
-        if (_stricmp(reinterpret_cast<const char*>(base + entry->Name), library) || !entry->OriginalFirstThunk) continue;
-        auto name = reinterpret_cast<const IMAGE_THUNK_DATA*>(base + entry->OriginalFirstThunk);
-        auto slot = reinterpret_cast<IMAGE_THUNK_DATA*>(base + entry->FirstThunk);
-        for (; name->u1.AddressOfData; ++name, ++slot) {
-            if (IMAGE_SNAP_BY_ORDINAL(name->u1.Ordinal)) continue;
-            if (!strcmp(reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(base + name->u1.AddressOfData)->Name, function)) return slot;
-        }
-    }
-    return nullptr;
-}
-template<class T> bool hookImport(HMODULE module, const char* function, T replacement, std::atomic<T>& original) {
-    auto slot = importSlot(module, "USER32.dll", function);
-    if (!slot) return false;
-    const auto current = reinterpret_cast<T>(slot->u1.Function);
-    if (current == replacement) return true;
-    if (!current) return false;
-    DWORD protection = 0;
-    if (!VirtualProtect(&slot->u1.Function, sizeof(slot->u1.Function), PAGE_READWRITE, &protection)) return false;
-    // Publish the forward target before any caller can reach the replacement.
-    original.store(current);
-    InterlockedExchangePointer(reinterpret_cast<void* volatile*>(&slot->u1.Function), reinterpret_cast<void*>(replacement));
-    VirtualProtect(&slot->u1.Function, sizeof(slot->u1.Function), protection, &protection);
-    return true;
-}
 DWORD WINAPI waitForUnity(void*) {
     for (int attempt = 0; attempt < 1200; ++attempt) {
         if (auto unity = GetModuleHandleW(L"UnityPlayer.dll")) { coalesceModuleRawInput(unity); return 0; }

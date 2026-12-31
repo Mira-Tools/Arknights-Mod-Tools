@@ -9,6 +9,9 @@
 #include <atomic>
 #include <cstdint>
 #include <stdexcept>
+#include <fstream>
+
+#pragma comment(lib, "advapi32.lib")
 
 namespace {
 using LoadBundle = void* (*)(void*, uint32_t, uint64_t);
@@ -350,6 +353,11 @@ std::string mouse() {
         ",\"records\":" + std::to_string(stats.records) + ",\"delivered\":" + std::to_string(stats.delivered) +
         ",\"relayed\":" + std::to_string(stats.relayed) + ",\"deferredMoves\":" + std::to_string(stats.deferred) + "}";
 }
+std::string window() {
+    const auto view = ark::windowScaling();
+    const auto size = [](SIZE value) { return "[" + std::to_string(value.cx) + "," + std::to_string(value.cy) + "]"; };
+    return std::string("{\"scalable\":") + (view.available ? "true" : "false") + ",\"render\":" + size(view.render) + ",\"client\":" + size(view.client) + "}";
+}
 std::string response(size_t changed = 0) {
     std::lock_guard lock(stateMutex);
     return "{\"success\":true,\"protocol\":" + std::string(reloadAvailable ? "2" : "1") + ",\"pid\":" + std::to_string(GetCurrentProcessId()) +
@@ -357,7 +365,7 @@ std::string response(size_t changed = 0) {
         ",\"lastPatch\":" + ark::jsonString(ark::utf8(lastPatch)) + ",\"changedBundles\":" + std::to_string(changed) + ",\"mappedBundles\":" + std::to_string(targets.size()) + ",\"refreshRequired\":true" +
         ",\"restoredBundles\":" + std::to_string(restoredBundles.load()) + ",\"ignoredStaleUnloads\":" + std::to_string(ignoredStaleUnloads.load()) +
         ",\"updatedOriginals\":" + std::to_string(updatedOriginals.load()) +
-        ",\"mouseCoalescing\":" + mouse() + "}";
+        ",\"mouseCoalescing\":" + mouse() + ",\"window\":" + window() + "}";
 }
 void serve() {
     // Managed operations register only for their own scope. Keeping this
@@ -415,6 +423,26 @@ DWORD WINAPI reloadServer(void*) {
     catch (const std::exception& error) { ark::writeStatus(statusDirectory, "unsupported", error.what()); }
     return 0;
 }
+int (*screenWidth)() = nullptr, (*screenHeight)() = nullptr;
+void (*setResolution)(int, int, int, int) = nullptr;
+SIZE renderSize() { return detaching.load() ? SIZE{} : SIZE{screenWidth(), screenHeight()}; }
+void chooseResolution(SIZE size) {
+    constexpr int windowedMode = 3;
+    if (!detaching.load()) setResolution(size.cx, size.cy, windowedMode, 0);
+}
+// Unity keeps PlayerPrefs under the two names in app.info.
+SIZE settingsResolution() {
+    std::ifstream info(executable.parent_path() / (executable.stem().wstring() + L"_Data") / L"app.info");
+    std::string company, product;
+    if (!std::getline(info, company) || !std::getline(info, product)) return {};
+    const auto trimmed = [](std::string text) { while (!text.empty() && (text.back() == '\r' || text.back() == ' ')) text.pop_back(); return ark::wide(text); };
+    const auto key = L"Software\\" + trimmed(company) + L"\\" + trimmed(product);
+    std::string settings(64 * 1024, '\0');
+    DWORD size = static_cast<DWORD>(settings.size());
+    if (RegGetValueW(HKEY_CURRENT_USER, key.c_str(), L"common_setting_h2012961537", RRF_RT_REG_BINARY, nullptr, settings.data(), &size) != ERROR_SUCCESS) return {};
+    settings.resize(size);
+    return ark::chosenResolution(settings);
+}
 void initializeManagedRuntime() {
     ark::writeStatus(statusDirectory, "initializing-managed", "Unity initialized; configuring resource hooks on a registered runtime thread");
     RuntimeThread attached;
@@ -451,6 +479,10 @@ void initializeManagedRuntime() {
     std::vector<void*> addresses;
     for (const auto& hook : hooks) addresses.push_back(resolve(hook.name));
     if (!addresses[0] || !addresses[1]) throw BindingsNotReady("Waiting for Unity AssetBundle internal-call registration");
+    screenWidth = reinterpret_cast<int(*)()>(resolve("UnityEngine.Screen::get_width"));
+    screenHeight = reinterpret_cast<int(*)()>(resolve("UnityEngine.Screen::get_height"));
+    setResolution = reinterpret_cast<void(*)(int, int, int, int)>(resolve("UnityEngine.Screen::SetResolution"));
+    if (screenWidth && screenHeight) ark::setEngineScreen({&renderSize, &settingsResolution, setResolution ? &chooseResolution : nullptr});
     for (const auto& entry : startupManifest.entries) targets.emplace(ark::normalized(entry.source), makeTarget(entry.replacement, entry.replacementHash, ark::normalized(entry.source)));
     for (size_t i = 2; i < addresses.size(); ++i) {
         if (!addresses[i] || std::find(addresses.begin(), addresses.begin() + i, addresses[i]) != addresses.begin() + i) reloadAvailable = false;
@@ -479,17 +511,18 @@ DWORD WINAPI initialize(void*) {
         if (_wcsicmp(executable.filename().c_str(), L"Arknights.exe")) return 0;
         auto length = GetEnvironmentVariableW(L"QAQR_ARKNIGHTS_MANIFEST", location, 32768);
         if (!length || length >= 32768) return 0;
+        // Before anything that takes time: the engine is about to create its window.
+        wchar_t resize[2]{};
+        if (GetEnvironmentVariableW(L"QAQR_ARKNIGHTS_RESIZABLE_WINDOW", resize, 2) == 1 && resize[0] == L'1') {
+            HMODULE module = nullptr;
+            if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                reinterpret_cast<LPCWSTR>(&ark::startWindowResize), &module)) ark::startWindowResize(ark::fs::path(location).parent_path().parent_path() / L"game-window.txt");
+        }
         // ArkLoader validates before CreateProcess. Rehashing here delays hook
         // installation while Unity is already starting to load resources.
         startupManifest = ark::readManifest(location, false);
         if (startupManifest.partial || ark::normalized(startupManifest.game) != ark::normalized(executable)) return 0;
         statusDirectory = startupManifest.file.parent_path();
-        wchar_t resize[2]{};
-        if (GetEnvironmentVariableW(L"QAQR_ARKNIGHTS_RESIZABLE_WINDOW", resize, 2) == 1 && resize[0] == L'1') {
-            HMODULE module = nullptr;
-            if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                reinterpret_cast<LPCWSTR>(&ark::startWindowResize), &module)) ark::startWindowResize(module);
-        }
         wchar_t coalesce[2]{};
         if (GetEnvironmentVariableW(L"QAQR_ARKNIGHTS_COALESCE_MOUSE", coalesce, 2) == 1 && coalesce[0] == L'1') ark::startMouseCoalescing();
         ark::writeStatus(statusDirectory, "waiting-module", "Waiting for GameAssembly; no managed APIs have been called");
