@@ -25,6 +25,10 @@ for (const name of ['minhook', 'UnityPy', 'Ark-Unpacker']) {
 const pins = JSON.parse(fs.readFileSync(path.join(root, 'sources.json'), 'utf8'));
 let sourceCommit = null;
 try { sourceCommit = run('git', [...bot, 'rev-parse', 'HEAD']); } catch { /* An initial checkout can be built before its first commit. */ }
+// <version of sources.json>.<commits on main>, as EFMR numbers its builds. A shallow checkout cannot count them.
+const numbered = sourceCommit && run('git', [...bot, 'rev-parse', '--is-shallow-repository']) === 'false';
+const version = numbered ? pins.version + '.' + run('git', [...bot, 'rev-list', '--count', '--first-parent', 'HEAD']) : undefined;
+if (!version) console.warn('This checkout has no full history: the component gets no version number');
 const sourceDirty = !!run('git', [...bot, 'status', '--porcelain', '--ignore-submodules=all']);
 const vswhere = path.join(process.env['ProgramFiles(x86)'] || 'C:/Program Files (x86)', 'Microsoft Visual Studio/Installer/vswhere.exe');
 const visualStudio = run(vswhere, ['-latest', '-products', '*', '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationPath']);
@@ -110,5 +114,5 @@ for (const entry of fs.readdirSync(dist, { recursive: true, withFileTypes: true 
   if (/\/PIL\/_(avif|imagingft|imagingtk)\./i.test(relative)) throw Error('Unused Pillow backend in output: ' + relative);
   inventory[relative] = hash(file);
 }
-fs.writeFileSync(path.join(dist, 'component.json'), JSON.stringify({ schemaVersion: 1, protocol: 1, source: pins.repository, sourceCommit, sourceDirty, dependencies, buildStatus: 'compiled', gameRuntimeValidated: false, capabilities: ['current-pc-bundle-rebuild', 'incremental-bundle-validation-v1', 'manifest-error-v1', 'incremental-bundle-build-v8', 'texture-hd-v1', 'in-place-bundle-build-v1', 'assetbundle-file-redirection', 'single-mod-reload-v2', 'multi-mod-reload-v1', 'aspect-window-resize-v1', 'raw-mouse-coalesce-v1', 'binding-check-v1', 'partial-bindings-v1', 'matching-bundle-files-v1', 'content-preview-v1', 'preview-serve-v1', 'preview-operator-parts-v1', 'resource-names-v1'], files: inventory }, null, 2));
+fs.writeFileSync(path.join(dist, 'component.json'), JSON.stringify({ schemaVersion: 1, protocol: 1, source: pins.repository, version, sourceCommit, sourceDirty, dependencies, buildStatus: 'compiled', gameRuntimeValidated: false, capabilities: ['current-pc-bundle-rebuild', 'incremental-bundle-validation-v1', 'manifest-error-v1', 'incremental-bundle-build-v8', 'texture-hd-v1', 'in-place-bundle-build-v1', 'assetbundle-file-redirection', 'single-mod-reload-v2', 'multi-mod-reload-v1', 'aspect-window-resize-v1', 'raw-mouse-coalesce-v1', 'binding-check-v1', 'partial-bindings-v1', 'matching-bundle-files-v1', 'content-preview-v1', 'preview-serve-v1', 'preview-operator-parts-v1', 'resource-names-v1'], files: inventory }, null, 2));
 console.log('Built source-controlled loader and offline worker; no game executed.');
