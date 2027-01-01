@@ -1,0 +1,158 @@
+7767517
+156 179
+Input l0 0 1 in0
+Split l1 1 2 in0 0 1
+Padding l2 1 1 1 2 0=2 1=2 2=2 3=2 4=1
+Convolution l3 1 1 2 3 0=64 1=3 3=1 4=0 5=1 6=1728
+Silu l4 1 1 3 4
+Convolution l5 1 1 4 5 0=64 1=3 3=1 4=0 5=1 6=36864
+Split l6 1 2 5 6 7
+ChannelNorm l7 1 1 6 8 0=64
+Convolution l8 1 1 8 9 0=192 1=1 3=1 4=0 5=1 6=12288
+GatedUnit l9 1 1 9 10
+Padding l10 1 1 10 11 0=1 1=1 2=1 3=1 4=1
+Convolution l11 1 1 11 12 0=64 1=3 3=1 4=0 5=1 6=55296
+BinaryOp l12 2 1 7 12 13 0=0
+Split l13 1 2 13 14 15
+ChannelNorm l14 1 1 14 16 0=64
+Convolution l15 1 1 16 17 0=192 1=1 3=1 4=0 5=1 6=12288
+GatedUnit l16 1 1 17 18
+Padding l17 1 1 18 19 0=1 1=1 2=1 3=1 4=1
+Convolution l18 1 1 19 20 0=64 1=3 3=1 4=0 5=1 6=55296
+BinaryOp l19 2 1 15 20 21 0=0
+Split l20 1 2 21 22 23
+Padding l21 1 1 23 24 0=1 1=1 2=1 3=1 4=1
+Convolution l22 1 1 24 25 0=128 1=3 3=2 4=0 5=1 6=73728
+Split l23 1 2 25 26 27
+ChannelNorm l24 1 1 26 28 0=128
+Convolution l25 1 1 28 29 0=384 1=1 3=1 4=0 5=0 6=49152
+WindowAttention l26 1 1 29 30 0=32 1=8 2=4
+Convolution l27 1 1 30 31 0=128 1=1 3=1 4=0 5=1 6=16384
+BinaryOp l28 2 1 27 31 32 0=0
+Split l29 1 2 32 33 34
+ChannelNorm l30 1 1 33 35 0=128
+Convolution l31 1 1 35 36 0=384 1=1 3=1 4=0 5=1 6=49152
+GatedUnit l32 1 1 36 37
+Padding l33 1 1 37 38 0=1 1=1 2=1 3=1 4=1
+Convolution l34 1 1 38 39 0=128 1=3 3=1 4=0 5=1 6=221184
+BinaryOp l35 2 1 34 39 40 0=0
+Split l36 1 2 40 41 42
+ChannelNorm l37 1 1 41 43 0=128
+Convolution l38 1 1 43 44 0=384 1=1 3=1 4=0 5=0 6=49152
+WindowAttention l39 1 1 44 45 0=32 1=8 2=0
+Convolution l40 1 1 45 46 0=128 1=1 3=1 4=0 5=1 6=16384
+BinaryOp l41 2 1 42 46 47 0=0
+Split l42 1 2 47 48 49
+ChannelNorm l43 1 1 48 50 0=128
+Convolution l44 1 1 50 51 0=384 1=1 3=1 4=0 5=1 6=49152
+GatedUnit l45 1 1 51 52
+Padding l46 1 1 52 53 0=1 1=1 2=1 3=1 4=1
+Convolution l47 1 1 53 54 0=128 1=3 3=1 4=0 5=1 6=221184
+BinaryOp l48 2 1 49 54 55 0=0
+Split l49 1 2 55 56 57
+ChannelNorm l50 1 1 56 58 0=128
+Convolution l51 1 1 58 59 0=384 1=1 3=1 4=0 5=0 6=49152
+WindowAttention l52 1 1 59 60 0=32 1=8 2=4
+Convolution l53 1 1 60 61 0=128 1=1 3=1 4=0 5=1 6=16384
+BinaryOp l54 2 1 57 61 62 0=0
+Split l55 1 2 62 63 64
+ChannelNorm l56 1 1 63 65 0=128
+Convolution l57 1 1 65 66 0=384 1=1 3=1 4=0 5=1 6=49152
+GatedUnit l58 1 1 66 67
+Padding l59 1 1 67 68 0=1 1=1 2=1 3=1 4=1
+Convolution l60 1 1 68 69 0=128 1=3 3=1 4=0 5=1 6=221184
+BinaryOp l61 2 1 64 69 70 0=0
+Split l62 1 2 70 71 72
+ChannelNorm l63 1 1 71 73 0=128
+Convolution l64 1 1 73 74 0=384 1=1 3=1 4=0 5=0 6=49152
+WindowAttention l65 1 1 74 75 0=32 1=8 2=0
+Convolution l66 1 1 75 76 0=128 1=1 3=1 4=0 5=1 6=16384
+BinaryOp l67 2 1 72 76 77 0=0
+Split l68 1 2 77 78 79
+ChannelNorm l69 1 1 78 80 0=128
+Convolution l70 1 1 80 81 0=384 1=1 3=1 4=0 5=1 6=49152
+GatedUnit l71 1 1 81 82
+Padding l72 1 1 82 83 0=1 1=1 2=1 3=1 4=1
+Convolution l73 1 1 83 84 0=128 1=3 3=1 4=0 5=1 6=221184
+BinaryOp l74 2 1 79 84 85 0=0
+Split l75 1 2 85 86 87
+ChannelNorm l76 1 1 86 88 0=128
+Convolution l77 1 1 88 89 0=384 1=1 3=1 4=0 5=0 6=49152
+WindowAttention l78 1 1 89 90 0=32 1=8 2=4
+Convolution l79 1 1 90 91 0=128 1=1 3=1 4=0 5=1 6=16384
+BinaryOp l80 2 1 87 91 92 0=0
+Split l81 1 2 92 93 94
+ChannelNorm l82 1 1 93 95 0=128
+Convolution l83 1 1 95 96 0=384 1=1 3=1 4=0 5=1 6=49152
+GatedUnit l84 1 1 96 97
+Padding l85 1 1 97 98 0=1 1=1 2=1 3=1 4=1
+Convolution l86 1 1 98 99 0=128 1=3 3=1 4=0 5=1 6=221184
+BinaryOp l87 2 1 94 99 100 0=0
+Split l88 1 2 100 101 102
+ChannelNorm l89 1 1 101 103 0=128
+Convolution l90 1 1 103 104 0=384 1=1 3=1 4=0 5=0 6=49152
+WindowAttention l91 1 1 104 105 0=32 1=8 2=0
+Convolution l92 1 1 105 106 0=128 1=1 3=1 4=0 5=1 6=16384
+BinaryOp l93 2 1 102 106 107 0=0
+Split l94 1 2 107 108 109
+ChannelNorm l95 1 1 108 110 0=128
+Convolution l96 1 1 110 111 0=384 1=1 3=1 4=0 5=1 6=49152
+GatedUnit l97 1 1 111 112
+Padding l98 1 1 112 113 0=1 1=1 2=1 3=1 4=1
+Convolution l99 1 1 113 114 0=128 1=3 3=1 4=0 5=1 6=221184
+BinaryOp l100 2 1 109 114 115 0=0
+Split l101 1 2 115 116 117
+ChannelNorm l102 1 1 116 118 0=128
+Convolution l103 1 1 118 119 0=384 1=1 3=1 4=0 5=0 6=49152
+WindowAttention l104 1 1 119 120 0=32 1=8 2=4
+Convolution l105 1 1 120 121 0=128 1=1 3=1 4=0 5=1 6=16384
+BinaryOp l106 2 1 117 121 122 0=0
+Split l107 1 2 122 123 124
+ChannelNorm l108 1 1 123 125 0=128
+Convolution l109 1 1 125 126 0=384 1=1 3=1 4=0 5=1 6=49152
+GatedUnit l110 1 1 126 127
+Padding l111 1 1 127 128 0=1 1=1 2=1 3=1 4=1
+Convolution l112 1 1 128 129 0=128 1=3 3=1 4=0 5=1 6=221184
+BinaryOp l113 2 1 124 129 130 0=0
+Split l114 1 2 130 131 132
+ChannelNorm l115 1 1 131 133 0=128
+Convolution l116 1 1 133 134 0=384 1=1 3=1 4=0 5=0 6=49152
+WindowAttention l117 1 1 134 135 0=32 1=8 2=0
+Convolution l118 1 1 135 136 0=128 1=1 3=1 4=0 5=1 6=16384
+BinaryOp l119 2 1 132 136 137 0=0
+Split l120 1 2 137 138 139
+ChannelNorm l121 1 1 138 140 0=128
+Convolution l122 1 1 140 141 0=384 1=1 3=1 4=0 5=1 6=49152
+GatedUnit l123 1 1 141 142
+Padding l124 1 1 142 143 0=1 1=1 2=1 3=1 4=1
+Convolution l125 1 1 143 144 0=128 1=3 3=1 4=0 5=1 6=221184
+BinaryOp l126 2 1 139 144 145 0=0
+Interp l127 1 1 145 146 0=1 1=2.0 2=2.0
+Concat l128 2 1 146 22 147
+Padding l129 1 1 147 148 0=1 1=1 2=1 3=1 4=1
+Convolution l130 1 1 148 149 0=96 1=3 3=1 4=0 5=1 6=165888
+Split l131 1 2 149 150 151
+ChannelNorm l132 1 1 150 152 0=96
+Convolution l133 1 1 152 153 0=320 1=1 3=1 4=0 5=1 6=30720
+GatedUnit l134 1 1 153 154
+Padding l135 1 1 154 155 0=1 1=1 2=1 3=1 4=1
+Convolution l136 1 1 155 156 0=96 1=3 3=1 4=0 5=1 6=138240
+BinaryOp l137 2 1 151 156 157 0=0
+Split l138 1 2 157 158 159
+ChannelNorm l139 1 1 158 160 0=96
+Convolution l140 1 1 160 161 0=320 1=1 3=1 4=0 5=1 6=30720
+GatedUnit l141 1 1 161 162
+Padding l142 1 1 162 163 0=1 1=1 2=1 3=1 4=1
+Convolution l143 1 1 163 164 0=96 1=3 3=1 4=0 5=1 6=138240
+BinaryOp l144 2 1 159 164 165 0=0
+Split l145 1 2 165 166 167
+ChannelNorm l146 1 1 166 168 0=96
+Convolution l147 1 1 168 169 0=320 1=1 3=1 4=0 5=1 6=30720
+GatedUnit l148 1 1 169 170
+Padding l149 1 1 170 171 0=1 1=1 2=1 3=1 4=1
+Convolution l150 1 1 171 172 0=96 1=3 3=1 4=0 5=1 6=138240
+BinaryOp l151 2 1 167 172 173 0=0
+Convolution l152 1 1 173 174 0=12 1=1 3=1 4=0 5=1 6=1152
+PixelShuffle l153 1 1 174 175 0=2
+Interp l154 1 1 0 176 0=2 1=2.0 2=2.0
+BinaryOp l155 2 1 176 175 out0 0=0

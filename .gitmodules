@@ -10,3 +10,8 @@
 	path = vendor/Ark-Unpacker
 	url = https://github.com/isHarryh/Ark-Unpacker.git
 	branch = v5.x
+[submodule "vendor/ncnn"]
+	path = vendor/ncnn
+	url = https://github.com/Tencent/ncnn.git
+	update = none
+	shallow = true

@@ -7,10 +7,11 @@
     "Ark-Unpacker": "v5.x"
   },
   "unityReference": "https://github.com/Unity-Technologies/UnityCsReference/blob/2021.3/Modules/AssetBundle/Managed/AssetBundle.bindings.cs",
-  "audioPolicy": "No FMOD SDK or runtime is included. The preview rewraps FMOD Vorbis clips as Ogg with the setup header table of python-fsb5 (MIT, python/vorbis_setups.bin); other FMOD codecs are not decoded. Existing WAV Mods are not supported by the experimental source loader.",
+  "audioPolicy": "No FMOD SDK or runtime is included. FMOD Vorbis clips are rewrapped as Ogg with the setup header table of python-fsb5 (MIT, python/vorbis_setups.bin), PCM clips as WAV; other FMOD codecs are not decoded. Sounds of Mods are kept in their own format.",
   "submoduleRepositories": {
     "minhook": "TsudaKageyu/minhook",
     "UnityPy": "Mira-Tools/UnityPy",
-    "Ark-Unpacker": "isHarryh/Ark-Unpacker"
+    "Ark-Unpacker": "isHarryh/Ark-Unpacker",
+    "ncnn": "Tencent/ncnn"
   }
 }
