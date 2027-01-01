@@ -324,10 +324,17 @@ void noteRead(const LoadedRef& entry, void* name, void* type, void* result, Read
     entry->requests.push_back({weak(result), known->second});
     watch(entry);
 }
+// The bundle behind a wrapper of the game. Unity destroys bundles by itself as well, all of them when the
+// game ends, before the scripts that release them run. The wrapper of one that was swapped has to hear of it.
+LoadedRef findOpen(void* bundle) {
+    const auto entry = find(bundle);
+    if (entry && entry->owner) closed(*entry, bundle, entry->owner->get());
+    return entry;
+}
 void* readAsset(Engine::LoadAsset original, void* bundle, void* name, void* type, Reading how) {
     RuntimeThread thread;
     LoadedRef entry;
-    if (thread) attempt("reading an asset", [&] { entry = find(bundle); });
+    if (thread) attempt("reading an asset", [&] { entry = findOpen(bundle); });
     void* result = original(bundle, name, type);
     if (entry && result) attempt("noting an asset", [&] { noteRead(entry, name, type, result, how); });
     return result;
@@ -415,7 +422,7 @@ void unloadBundle(void* bundle, bool destroyObjects) {
     RuntimeThread thread;
     LoadedRef entry;
     void* owner = nullptr;
-    if (thread) attempt("finding a bundle", [&] { if ((entry = find(bundle))) owner = entry->owner ? entry->owner->get() : bundle; });
+    if (thread) attempt("finding a bundle", [&] { if ((entry = findOpen(bundle))) owner = entry->owner ? entry->owner->get() : bundle; });
     engine.unload(bundle, destroyObjects);
     if (entry) attempt("noting a release", [&] {
         // One that Unity did not close is still the game's.

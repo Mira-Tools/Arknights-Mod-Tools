@@ -196,6 +196,21 @@ void waitsForTheGame(const fs::path& a, const fs::path& b) {
     unloadBundle(bundle, true);
     unloadBundle(other, true);
 }
+// At the end of the game Unity destroys every bundle, and only then lets the scripts release theirs.
+void endsWithSwappedBundles(const fs::path& a) {
+    const auto bundle = open(a);
+    const auto before = fake::behind(bundle)->content.art;
+    apply(patches / (before == 2 ? L"waits/manifest.tsv" : L"late/manifest.tsv"));
+    const auto native = fake::behind(bundle);
+    check(native->content.art != before && native->wrapper != bundle, "The bundle was not swapped");
+    native->open = false;
+    fake::opened.erase(native->content.identity);
+    native->wrapper->native = nullptr;
+    const auto refused = [&](const auto& use) { try { use(); } catch (const std::runtime_error&) { return !fake::behind(bundle); } return false; };
+    check(refused([&] { show(bundle); }), "An asset was read from a bundle Unity had destroyed");
+    check(refused([&] { unloadBundle(bundle, true); }), "A bundle Unity had destroyed was released again");
+    apply(patches / (before == 2 ? L"late/manifest.tsv" : L"waits/manifest.tsv"));
+}
 // The two switches, and bundles that never change while they are open.
 void leavesTheScreen(const fs::path& a, const fs::path& sound) {
     fake::Content first{L"a.ab", 1}, second{L"a.ab", 2}, clip{L"sound", 1};
@@ -359,6 +374,7 @@ int wmain(int argc, wchar_t** argv) {
 
         followsPatches(a);
         waitsForTheGame(a, b);
+        endsWithSwappedBundles(a);
         leavesTheScreen(a, sound);
         returnsToLaunch(a, c);
         fallsBack(b);
