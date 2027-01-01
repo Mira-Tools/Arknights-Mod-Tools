@@ -16,7 +16,7 @@ from ctypes import wintypes
 
 GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL = 0x80000000, 1, 3, 0x80
 GENERIC_WRITE, FILE_SHARE_DELETE, CREATE_NEW = 0x40000000, 4, 1
-FSCTL_READ_FILE_USN_DATA, FSCTL_WRITE_USN_CLOSE_RECORD = 0x900EB, 0x900EF
+FSCTL_READ_FILE_USN_DATA, FSCTL_WRITE_USN_CLOSE_RECORD, FSCTL_QUERY_USN_JOURNAL = 0x900EB, 0x900EF, 0x900F4
 INVALID_HANDLE = ctypes.c_void_p(-1).value
 
 
@@ -50,8 +50,10 @@ def _stamp(handle):
         return None
     # The journal number follows two file references: 8 bytes each in record version 2, 16 in version 3.
     offset = {2: 24, 3: 40}.get(int.from_bytes(record.raw[4:6], 'little'))
-    usn = int.from_bytes(record.raw[offset:offset + 8], 'little', signed=True) if offset and size.value >= offset + 8 else 0
-    if usn <= 0:
+    usn = int.from_bytes(record.raw[offset:offset + 8], 'little', signed=True) if offset and size.value >= offset + 8 else -1
+    # NTFS numbers a file at its first change since the journal exists. 0 is one that had
+    # none, which says as much as long as there is a journal.
+    if usn < 0 or (usn == 0 and not kernel32.DeviceIoControl(handle, FSCTL_QUERY_USN_JOURNAL, None, 0, record, len(record), ctypes.byref(size), None)):
         return None
     return ':'.join(map(str, (information.volume, (information.index_high << 32) | information.index_low,
         (information.size_high << 32) | information.size_low, basic.written, basic.changed, basic.created, usn)))
@@ -98,11 +100,14 @@ class FileHashes:
         if store:
             if os.path.islink(store):
                 raise ValueError('Linked hash store is not supported')
-            try:
-                with open(store, encoding='utf-8') as stream:
-                    self.known = dict(line.split() for line in stream if len(line.split()) == 2)
-            except (OSError, ValueError):
-                pass  # Without a store every file is read once.
+            self.known = self._stored()
+
+    def _stored(self):
+        try:
+            with open(self.store, encoding='utf-8') as stream:
+                return dict(line.split() for line in stream if len(line.split()) == 2)
+        except (OSError, ValueError):
+            return {}  # Without a store every file is read once.
 
     def learn(self, verified):
         """Take over what the loader verified: each line of its record is the hash it
@@ -171,10 +176,13 @@ class FileHashes:
             pass  # The loader can verify any missing entries by reading their bytes.
 
     def save(self, *, only_used):
-        """A build of the whole library keeps what it met, so the store does not grow with files that are gone."""
+        """A build of the whole library keeps what it met, so the store does not grow with files that are gone.
+        Others add what they read to what is there by now: another process may have saved meanwhile."""
         if not self.store:
             return
-        temporary = self.store + '.new'
+        if not only_used:
+            self.known = {**self._stored(), **self.known}
+        temporary = f'{self.store}.{os.getpid()}.new'  # A resident process may save at the same time.
         try:
             with open(temporary, 'w', encoding='utf-8', newline='') as stream:
                 stream.writelines(stamp + ' ' + value + chr(10) for stamp, value in (self.used if only_used else self.known).items())

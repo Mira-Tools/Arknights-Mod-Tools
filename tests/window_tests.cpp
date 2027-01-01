@@ -252,7 +252,27 @@ void scaling(HINSTANCE instance, const std::filesystem::path& saved) {
     require(!with("resolutionSetting", "other").cx && !with("\"height\":2160", "\"tall\":2160").cx && !with("3840", "0").cx && !ark::chosenResolution("{").cx, "an unknown setting was read as a resolution");
     DestroyWindow(window);
 }
-int main() {
+// Runs the test again on a desktop of its own: its windows never appear in front of whoever uses the computer.
+int onOwnDesktop() {
+    wchar_t self[32768]{}; GetModuleFileNameW(nullptr, self, 32768);
+    wchar_t name[] = L"arknights-window-fixtures", command[] = L"WindowTests --here";
+    const auto desktop = CreateDesktopW(name, nullptr, nullptr, 0, GENERIC_ALL, nullptr);
+    if (!desktop) { std::cerr << "no desktop for the test\n"; return 1; }
+    STARTUPINFOW startup{sizeof(startup)}; startup.lpDesktop = name; startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE); startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    for (const auto handle : {startup.hStdOutput, startup.hStdError}) SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+    PROCESS_INFORMATION process{};
+    DWORD exit = 1;
+    if (CreateProcessW(self, command, nullptr, nullptr, TRUE, 0, nullptr, nullptr, &startup, &process)) {
+        if (WaitForSingleObject(process.hProcess, 25000) != WAIT_OBJECT_0) TerminateProcess(process.hProcess, 1);
+        GetExitCodeProcess(process.hProcess, &exit);
+        CloseHandle(process.hThread); CloseHandle(process.hProcess);
+    }
+    CloseDesktop(desktop);
+    return static_cast<int>(exit);
+}
+int main(int argc, char**) {
+    if (argc == 1) return onOwnDesktop();
     try {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         WNDCLASSW klass{}; klass.lpfnWndProc = fixedWindow; klass.lpszClassName = L"QAQRWindowResizeTest"; klass.hInstance = GetModuleHandleW(nullptr);

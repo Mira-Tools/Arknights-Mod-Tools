@@ -1,50 +1,100 @@
-#include "manifest.hpp"
+#include "bundles.hpp"
+#include "frames.hpp"
+#include "input.hpp"
 #include "reload-ipc.hpp"
 #include "window.hpp"
-#include "input.hpp"
 #include <MinHook.h>
-#include <memory>
-#include <mutex>
 #include <algorithm>
-#include <atomic>
-#include <cstdint>
-#include <stdexcept>
 #include <fstream>
+#include <mutex>
 
 #pragma comment(lib, "advapi32.lib")
 
+#ifndef ARK_VERSION
+#define ARK_VERSION local
+#endif
+#ifndef ARK_COMMIT
+#define ARK_COMMIT unknown
+#endif
+#define ARK_TEXT(value) #value
+#define ARK_STRING(value) ARK_TEXT(value)
+
 namespace {
-using LoadBundle = void* (*)(void*, uint32_t, uint64_t);
-using LoadAsset = void* (*)(void*, void*, void*);
-LoadBundle originalSync = nullptr, originalAsync = nullptr;
-LoadAsset originalAsset = nullptr, originalAssetAsync = nullptr, originalSubAssets = nullptr, originalSubAssetsAsync = nullptr;
-void* (*originalGetBundle)(void*) = nullptr;
-void (*originalUnload)(void*, bool) = nullptr;
-const wchar_t* (*stringChars)(void*) = nullptr;
-int32_t (*stringLength)(void*) = nullptr;
-void* (*stringNew)(const wchar_t*, int32_t) = nullptr;
-uint32_t (*handleNew)(void*, bool) = nullptr, (*handleWeak)(void*, bool) = nullptr;
-void* (*handleTarget)(uint32_t) = nullptr;
-void (*handleFree)(uint32_t) = nullptr;
-void* (*invoke)(const void*, void*, void**, void**) = nullptr;
-void* (*unbox)(void*) = nullptr;
-const void *loadMethod = nullptr, *unloadMethod = nullptr, *doneMethod = nullptr;
-ark::fs::path statusDirectory, executable;
-std::wstring lastPatch;
-std::mutex stateMutex;
-thread_local bool internalLoad = false;
-std::atomic_bool detaching = false;
-bool reloadAvailable = false;
-void* runtimeDomain = nullptr;
-void* (*threadCurrent)() = nullptr;
-void* (*threadAttach)(void*) = nullptr;
-void (*threadDetach)(void*) = nullptr;
-void* (*domainGet)() = nullptr;
+using namespace ark;
+constexpr const char* version = ARK_STRING(ARK_VERSION);
+constexpr const char* commit = ARK_STRING(ARK_COMMIT);
+
+fs::path executable, manifestFile;
 HMODULE gameAssembly = nullptr;
-ark::Manifest startupManifest;
+ULONGLONG processStart = 0;
+std::atomic<ULONGLONG> activeAfter = 0;
+std::mutex stateMutex;
+std::string state = "starting", detail;
+std::atomic_bool gameUpdated = false;
+BackgroundRate backgroundRate;
+bool systemCursor = false, liveSwap = true, screenRefresh = false;
+
+// Memory in use as the engine counts it, asked for by the pipe and read in the next frame.
+std::atomic_bool memoryWanted = false;
+std::atomic_uint64_t textureBytes = 0, allocatedBytes = 0;
+HANDLE memoryRead = nullptr;
+
+std::string mouse() {
+    const auto stats = mouseCoalescingStats();
+    return Fields().add("active", stats.active).add("redirected", stats.redirected).add("records", stats.records).add("delivered", stats.delivered)
+        .add("relayed", stats.relayed).add("deferredMoves", stats.deferred).object();
+}
+std::string window() {
+    const auto view = windowScaling();
+    const auto size = [](SIZE value) { return "[" + std::to_string(value.cx) + "," + std::to_string(value.cy) + "]"; };
+    return Fields().add("scalable", view.available).raw("render", size(view.render)).raw("client", size(view.client)).object();
+}
+std::string describe() {
+    Fields status;
+    status.add("success", true).add("protocol", canSwap ? 2 : 1).add("pid", GetCurrentProcessId()).add("version", version).add("commit", commit);
+    { std::lock_guard lock(stateMutex); status.add("state", state).add("detail", detail); }
+    status.add("activeAfterMs", activeAfter.load()).add("manifest", manifestFile.wstring()).add("gameUpdated", gameUpdated.load());
+    describeBundles(status);
+    status.add("liveSwap", canSwap && liveSwap).add("screenRefresh", canSwap && liveSwap && screenRefresh).add("systemCursor", systemCursor).add("backgroundRateLowered", backgroundRate.active())
+        .raw("memory", Fields().add("textures", textureBytes.load()).add("allocated", allocatedBytes.load()).object())
+        .raw("mouseCoalescing", mouse()).raw("window", window());
+    return status.object();
+}
+void setState(const std::string& name, const std::string& text) {
+    { std::lock_guard lock(stateMutex); state = name; detail = text; }
+    journal(name + ": " + text);
+    writeStatus(describe());
+}
+
+bool inFront() {
+    DWORD process = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &process);
+    return process == GetCurrentProcessId();
+}
+// The runtime's work on the main thread, at the start of a frame's first script call.
+void frame() {
+    static int last = -1;
+    static ULONGLONG nextLook = 0;
+    if (engine.frameCount) { const int now = engine.frameCount(); if (now == last) return; last = now; }
+    try {
+        if (bundlesWaiting) advanceBundles();
+        if (const auto now = GetTickCount64(); backgroundRate.enabled() && now >= nextLook) { nextLook = now + 250; backgroundRate.step(inFront()); }
+        if (memoryWanted.exchange(false)) {
+            if (engine.textureMemory) textureBytes = engine.textureMemory();
+            if (engine.allocatedMemory) allocatedBytes = engine.allocatedMemory();
+            SetEvent(memoryRead);
+        }
+    } catch (...) { journal("error: the work of a frame was given up"); }
+}
+// Whether a script called this way may load bundles. Others run while the engine loads or draws.
+bool startsFrame(const void* method) {
+    const char* name = vm.methodName ? vm.methodName(method) : nullptr;
+    return name && (!strcmp(name, "Update") || !strcmp(name, "LateUpdate") || !strcmp(name, "FixedUpdate") || !strcmp(name, "InvokeMoveNext"));
+}
+
+struct BindingsNotReady : std::runtime_error { using std::runtime_error::runtime_error; };
 std::atomic<int> initializationState = 0, initializationDepth = 0;
 std::atomic<ULONGLONG> nextInitializationAttempt = 0;
-struct BindingsNotReady : std::runtime_error { using std::runtime_error::runtime_error; };
 int (*originalInit)(const char*) = nullptr;
 int (*originalInitUtf16)(const wchar_t*) = nullptr;
 void (*originalShutdown)() = nullptr;
@@ -54,21 +104,21 @@ void (*managedInitializer)() = initializeManagedRuntime;
 void enterManagedRuntime() {
     // domain_get may allocate its singleton. Never poll it from a native
     // bootstrap thread: wait for Unity's initialization or a registered VM call.
-    if (detaching.load() || initializationState.load() != 0 || initializationDepth.load() != 0 || GetTickCount64() < nextInitializationAttempt.load() || !threadCurrent || !threadCurrent()) return;
+    if (initializationState.load() != 0 || detaching.load() || initializationDepth.load() != 0 || GetTickCount64() < nextInitializationAttempt.load() || !vm.threadCurrent || !vm.threadCurrent()) return;
     int expected = 0;
     if (!initializationState.compare_exchange_strong(expected, 1)) return;
     try {
-        runtimeDomain = domainGet();
+        runtimeDomain = vm.domainGet();
         if (!runtimeDomain) { initializationState.store(0); return; }
         managedInitializer();
         initializationState.store(2);
     } catch (const BindingsNotReady& error) {
-        nextInitializationAttempt.store(GetTickCount64() + 100);
+        // Soon: every bundle loaded until then is the game's own.
+        if (!nextInitializationAttempt.exchange(GetTickCount64() + 10)) setState("waiting-bindings", error.what());
         initializationState.store(0);
-        ark::writeStatus(statusDirectory, "waiting-bindings", error.what());
     } catch (const std::exception& error) {
         initializationState.store(3);
-        ark::writeStatus(statusDirectory, "unsupported", error.what());
+        setState("unsupported", error.what());
     }
 }
 struct InitializingUnity {
@@ -89,421 +139,173 @@ int initializeUtf16(const wchar_t* name) {
 }
 void* invokeManaged(const void* method, void* object, void** parameters, void** exception) {
     enterManagedRuntime();
-    return invoke(method, object, parameters, exception);
+    thread_local int depth = 0;
+    struct Level { int& depth; explicit Level(int& value) : depth(value) { ++depth; } ~Level() { --depth; } } level(depth);
+    if (depth == 1 && (bundlesWaiting.load(std::memory_order_relaxed) || memoryWanted.load(std::memory_order_relaxed) || backgroundRate.enabled()) &&
+        initializationState.load() == 2 && !detaching.load() && engine.isMainThread && engine.isMainThread() && startsFrame(method)) frame();
+    return vm.invoke(method, object, parameters, exception);
 }
 void shutdownRuntime() {
     // Unity tears its domain down before DLL_PROCESS_DETACH. Resource hooks
     // must stop entering the VM during that earlier shutdown phase.
     detaching.store(true);
+    setState("ended", "The game ended");
     originalShutdown();
 }
 
-// Native Unity workers can enter an icall without being IL2CPP threads. Any
-// allocation, GC handle or managed invocation below needs a registered stack.
-// Only detach threads attached by this scope; leave Unity-owned threads alone.
-struct RuntimeThread {
-    void* owned = nullptr;
-    bool ready = false;
-    RuntimeThread() {
-        if (detaching.load() || !runtimeDomain || !threadCurrent || !threadAttach || !threadDetach) return;
-        if (threadCurrent()) ready = true;
-        else { owned = threadAttach(runtimeDomain); ready = owned != nullptr; }
+// The game replaces this list last when it has updated itself.
+class UpdateWatch {
+public:
+    void start() { first = stamps(); }
+    void look() { if (!gameUpdated && stamps() != first) { gameUpdated = true; journal("the game updated its resources; Mods for the new ones need a new build"); } }
+private:
+    static std::string stamps() {
+        std::string found;
+        for (const auto* folder : {L"PersistentData/Bundles", L"StreamingAssets/AB/Windows"}) {
+            WIN32_FILE_ATTRIBUTE_DATA info{};
+            GetFileAttributesExW((executable.parent_path() / L"Arknights_Data" / folder / L"hot_update_list.json").c_str(), GetFileExInfoStandard, &info);
+            found += std::to_string(info.nFileSizeLow) + ":" + std::to_string(info.ftLastWriteTime.dwHighDateTime) + ":" + std::to_string(info.ftLastWriteTime.dwLowDateTime) + ";";
+        }
+        return found;
     }
-    ~RuntimeThread() { if (owned && !detaching.load()) threadDetach(owned); }
-    RuntimeThread(const RuntimeThread&) = delete;
-    RuntimeThread& operator=(const RuntimeThread&) = delete;
-    explicit operator bool() const { return ready; }
-};
+    std::string first;
+} updateWatch;
 
-struct Managed {
-    uint32_t handle;
-    Managed(void* object, bool weak = false) : handle(0) {
-        RuntimeThread thread;
-        if (!thread) throw std::runtime_error("Could not register an IL2CPP resource thread");
-        handle = weak ? handleWeak(object, false) : handleNew(object, false);
-        if (!handle) throw std::runtime_error("Could not retain a runtime resource");
+std::string answer(const std::wstring& request) {
+    if (request.starts_with(L"?loaded")) return Fields().add("success", true).add("pid", GetCurrentProcessId()).add("now", unixTime()).raw("bundles", describeLoaded(request.ends_with(L" assets"))).object();
+    if (request.empty()) {
+        if (canSwap && initializationState.load() == 2 && !detaching.load()) { ResetEvent(memoryRead); memoryWanted = true; WaitForSingleObject(memoryRead, 200); }
+        updateWatch.look();
+        return describe();
     }
-    ~Managed() { if (!detaching.load()) { RuntimeThread thread; if (thread) handleFree(handle); } }
-    void* get() const { RuntimeThread thread; return thread ? handleTarget(handle) : nullptr; }
-};
-// What tells an original from the one an update puts in its place while the game runs.
-struct Stamp { uint64_t size = 0, written = 0; bool operator==(const Stamp&) const = default; };
-Stamp stampOf(const std::wstring& file) {
-    WIN32_FILE_ATTRIBUTE_DATA info{};
-    if (file.empty() || !GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &info)) return {};
-    return {(uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow, (uint64_t(info.ftLastWriteTime.dwHighDateTime) << 32) | info.ftLastWriteTime.dwLowDateTime};
-}
-struct Target { ark::fs::path file; std::string version; std::shared_ptr<Managed> name; Stamp original; };
-struct Loaded {
-    void* identity = nullptr;
-    std::wstring source;
-    std::shared_ptr<Target> target;
-    std::shared_ptr<Managed> object;
-    std::shared_ptr<Loaded> successor;
-    std::shared_ptr<Managed> successorPin;
-    std::atomic_bool unloaded = false;
-    std::mutex reloadMutex;
-};
-struct Pending { std::shared_ptr<Managed> object; std::wstring source; std::shared_ptr<Target> target; };
-std::map<std::wstring, std::shared_ptr<Target>> targets;
-std::map<void*, std::shared_ptr<Loaded>> loaded;
-std::map<std::wstring, std::vector<std::weak_ptr<Loaded>>> sourceBundles;
-size_t remembered = 0, pendingLoads = 0;
-std::atomic_size_t restoredBundles = 0, ignoredStaleUnloads = 0, updatedOriginals = 0;
-std::map<void*, Pending> creating;
-std::map<std::wstring, std::vector<Pending>> assetRequests;
-
-std::shared_ptr<Target> makeTarget(const ark::fs::path& file, const std::string& version, const std::wstring& source = {}) {
-    RuntimeThread thread;
-    if (!thread) throw std::runtime_error("Could not register an IL2CPP resource thread");
-    auto name = file.wstring();
-    auto object = stringNew(name.data(), static_cast<int32_t>(name.size()));
-    if (!object) throw std::runtime_error("Could not create a resource path");
-    return std::make_shared<Target>(Target{file, version, std::make_shared<Managed>(object), stampOf(source)});
-}
-std::shared_ptr<Target> targetFor(const std::wstring& source) {
-    std::lock_guard lock(stateMutex);
-    auto found = targets.find(source);
-    return found == targets.end() ? nullptr : found->second;
-}
-// The game can update itself after the manifest was accepted. A bundle made from the earlier original
-// does not belong to the new one, whose own is used until Mods are prepared for it.
-std::shared_ptr<Target> currentTarget(const std::wstring& source) {
-    auto target = targetFor(source);
-    if (!target || stampOf(source) == target->original) return target;
-    std::lock_guard lock(stateMutex);
-    auto found = targets.find(source);
-    if (found != targets.end() && found->second == target) { targets.erase(found); ++updatedOriginals; }
-    return nullptr;
-}
-bool same(const std::shared_ptr<Target>& a, const std::shared_ptr<Target>& b) {
-    return (!a && !b) || (a && b && a->version == b->version);
-}
-std::wstring sourceFor(void* input, uint64_t offset = 0) {
-    if (!input || offset) return {};
-    auto count = stringLength(input);
-    if (count <= 0 || count > 32760) return {};
-    auto file = ark::fs::absolute(ark::fs::path(std::wstring(stringChars(input), count))).lexically_normal();
-    if (!ark::within(file, executable.parent_path() / L"Arknights_Data")) return {};
-    return ark::normalized(file);
-}
-void remember(void* object, const std::wstring& source, const std::shared_ptr<Target>& target) {
-    if (!object || source.empty()) return;
-    auto entry = std::make_shared<Loaded>();
-    entry->identity = object; entry->source = source; entry->target = target; entry->object = std::make_shared<Managed>(object, true);
-    std::lock_guard lock(stateMutex);
-    // Amortize dead-wrapper cleanup; ordinary loads never scan all live bundles.
-    if (++remembered % 128 == 0) {
-        for (auto it = loaded.begin(); it != loaded.end();) {
-            if (it->second->object->get() != it->first) it = loaded.erase(it); else ++it;
-        }
-        for (auto it = sourceBundles.begin(); it != sourceBundles.end();) {
-            std::erase_if(it->second, [](const auto& item) { return item.expired(); });
-            if (it->second.empty()) it = sourceBundles.erase(it); else ++it;
-        }
-    }
-    auto existing = loaded.find(object);
-    if (existing != loaded.end() && existing->second->object->get() == object) return;
-    if (existing != loaded.end()) loaded.erase(existing);
-    auto& siblings = sourceBundles[source];
-    auto pin = std::make_shared<Managed>(object);
-    for (auto it = siblings.begin(); it != siblings.end();) {
-        auto previous = it->lock();
-        if (!previous || !previous->object->get()) { if (previous) loaded.erase(previous->identity); it = siblings.erase(it); }
-        else { previous->successor = entry; previous->successorPin = pin; ++it; }
-    }
-    siblings.push_back(entry);
-    loaded.emplace(object, entry);
-}
-std::shared_ptr<Loaded> known(void* object) {
-    std::lock_guard lock(stateMutex);
-    auto found = loaded.find(object);
-    if (found == loaded.end() || found->second->object->get() != object) return nullptr;
-    auto entry = found->second;
-    while (entry->successor) entry = entry->successor;
-    return entry;
-}
-bool busy(const std::wstring& source) {
-    std::vector<Pending> pending;
-    { std::lock_guard lock(stateMutex); auto found = assetRequests.find(source); if (found != assetRequests.end()) pending = found->second; for (const auto& [_, request] : creating) if (request.source == source) pending.push_back(request); }
-    for (const auto& request : pending) {
-        if (request.source != source) continue;
-        auto object = request.object->get();
-        if (!object) continue;
-        void* exception = nullptr;
-        auto result = invoke(doneMethod, object, nullptr, &exception);
-        if (exception || !result || !*static_cast<bool*>(unbox(result))) return true;
-    }
-    return false;
-}
-bool retire(const std::shared_ptr<Loaded>& entry) {
-    if (busy(entry->source)) return false;
-    { std::lock_guard lock(stateMutex); if (entry->unloaded || !entry->object->get()) return true; }
-    bool destroyObjects = false;
-    void* args[] = {&destroyObjects}; void* exception = nullptr;
-    // Capture Unity exceptions; never destroy objects still displayed in a scene.
-    invoke(unloadMethod, entry->object->get(), args, &exception);
-    return !exception;
-}
-void* currentBundle(const std::shared_ptr<Loaded>& entry) {
-    auto desired = targetFor(entry->source);
-    const bool wasUnloaded = entry->unloaded.load();
-    if (!wasUnloaded && same(desired, entry->target)) return entry->object->get();
-    std::unique_lock lock(entry->reloadMutex, std::try_to_lock);
-    if (!lock || !retire(entry)) return entry->unloaded ? nullptr : entry->object->get();
-    struct Guard { Guard() { internalLoad = true; } ~Guard() { internalLoad = false; } } guard;
-    auto load = [&](const std::shared_ptr<Target>& target) {
-        auto chosen = target ? target : makeTarget(entry->source, "");
-        uint32_t crc = 0; uint64_t offset = 0; void* exception = nullptr;
-        void* args[] = {chosen->name->get(), &crc, &offset};
-        auto result = invoke(loadMethod, nullptr, args, &exception);
-        if (exception || !result) return static_cast<void*>(nullptr);
-        remember(result, entry->source, target);
-        return result;
-    };
-    if (auto result = load(desired)) { if (wasUnloaded) ++restoredBundles; return result; }
-    auto result = load(entry->target);
-    ark::writeStatus(statusDirectory, "reload-deferred", "Changed bundle load failed; previous resources were retained. Re-enter the character view to retry.");
-    return result;
-}
-void* loadFile(LoadBundle original, void* input, uint32_t crc, uint64_t offset, bool async) {
-    RuntimeThread thread;
-    if (!thread) return original(input, crc, offset);
-    if (internalLoad) return original(input, crc, offset);
-    auto source = sourceFor(input, offset);
-    if (source.empty()) return original(input, crc, offset);
-    auto target = currentTarget(source);
-    if (!reloadAvailable) return original(target ? target->name->get() : input, target ? 0 : crc, offset);
-    std::shared_ptr<Loaded> previous;
-    { std::lock_guard lock(stateMutex); auto found = sourceBundles.find(source); if (found != sourceBundles.end()) for (auto it = found->second.rbegin(); it != found->second.rend(); ++it) if (auto entry = it->lock(); entry && !entry->successor && entry->object->get()) { previous = entry; break; } }
-    if (previous && !same(target, previous->target)) {
-        if (!async) return currentBundle(previous);
-        std::unique_lock lock(previous->reloadMutex, std::try_to_lock);
-        if (!lock || !retire(previous)) target = previous->target;
-    }
-    // Accepted manifests own immutable files for the entire game session.
-    // Validation is done at launch/reload, outside Unity's resource hot path.
-    auto result = original(target ? target->name->get() : input, target ? 0 : crc, offset);
-    if (!result) return result;
-    if (async) {
-        Pending request{std::make_shared<Managed>(result, true), source, target};
-        std::lock_guard lock(stateMutex);
-        if (++pendingLoads % 128 == 0) {
-            for (auto it = creating.begin(); it != creating.end();) { if (it->second.object->get() != it->first) it = creating.erase(it); else ++it; }
-        }
-        creating.insert_or_assign(result, std::move(request));
-    } else remember(result, source, target);
-    return result;
-}
-void* loadSync(void* f, uint32_t c, uint64_t o) { try { return loadFile(originalSync, f, c, o, false); } catch (const std::exception&) { return originalSync(f, c, o); } }
-void* loadAsync(void* f, uint32_t c, uint64_t o) { try { return loadFile(originalAsync, f, c, o, true); } catch (const std::exception&) { return originalAsync(f, c, o); } }
-void* getBundle(void* request) {
-    RuntimeThread thread;
-    if (!thread) return originalGetBundle(request);
-    auto result = originalGetBundle(request);
-    Pending pending;
-    { std::lock_guard lock(stateMutex); auto found = creating.find(request); if (found == creating.end()) return result; pending = found->second; creating.erase(found); }
-    remember(result, pending.source, pending.target);
-    return result;
-}
-void unload(void* object, bool destroyObjects) {
-    RuntimeThread thread;
-    if (!thread) { originalUnload(object, destroyObjects); return; }
-    // Unload belongs to the wrapper Unity released. Only asset reads follow
-    // successors; forwarding a stale release would destroy the new generation.
-    {
-        std::lock_guard lock(stateMutex);
-        auto found = loaded.find(object);
-        if (found != loaded.end() && found->second->object->get() == object && found->second->unloaded) {
-            ++ignoredStaleUnloads;
-            return;
-        }
-    }
-    originalUnload(object, destroyObjects);
-    std::lock_guard lock(stateMutex);
-    auto found = loaded.find(object);
-    if (found != loaded.end()) found->second->unloaded = true;
-}
-void* asset(LoadAsset original, void* bundle, void* name, void* type, bool async) {
-    RuntimeThread thread;
-    if (!thread) return original(bundle, name, type);
-    auto entry = known(bundle);
-    if (entry) {
-        bundle = currentBundle(entry);
-        if (!bundle) return nullptr;
-    }
-    auto result = original(bundle, name, type);
-    if (async && result && entry) {
-        Pending request{std::make_shared<Managed>(result, true), entry->source, nullptr};
-        std::lock_guard lock(stateMutex);
-        auto& pending = assetRequests[entry->source];
-        std::erase_if(pending, [](const Pending& item) { return !item.object->get(); });
-        pending.push_back(std::move(request));
-    }
-    return result;
-}
-void* loadAsset(void* b, void* n, void* t) { return asset(originalAsset, b, n, t, false); }
-void* loadAssetAsync(void* b, void* n, void* t) { return asset(originalAssetAsync, b, n, t, true); }
-void* subAssets(void* b, void* n, void* t) { return asset(originalSubAssets, b, n, t, false); }
-void* subAssetsAsync(void* b, void* n, void* t) { return asset(originalSubAssetsAsync, b, n, t, true); }
-
-std::string mouse() {
-    const auto stats = ark::mouseCoalescingStats();
-    return std::string("{\"active\":") + (stats.active ? "true" : "false") + ",\"redirected\":" + (stats.redirected ? "true" : "false") +
-        ",\"records\":" + std::to_string(stats.records) + ",\"delivered\":" + std::to_string(stats.delivered) +
-        ",\"relayed\":" + std::to_string(stats.relayed) + ",\"deferredMoves\":" + std::to_string(stats.deferred) + "}";
-}
-std::string window() {
-    const auto view = ark::windowScaling();
-    const auto size = [](SIZE value) { return "[" + std::to_string(value.cx) + "," + std::to_string(value.cy) + "]"; };
-    return std::string("{\"scalable\":") + (view.available ? "true" : "false") + ",\"render\":" + size(view.render) + ",\"client\":" + size(view.client) + "}";
-}
-std::string response(size_t changed = 0) {
-    std::lock_guard lock(stateMutex);
-    return "{\"success\":true,\"protocol\":" + std::string(reloadAvailable ? "2" : "1") + ",\"pid\":" + std::to_string(GetCurrentProcessId()) +
-        ",\"manifest\":" + ark::jsonString(ark::utf8((statusDirectory / L"manifest.tsv").wstring())) +
-        ",\"lastPatch\":" + ark::jsonString(ark::utf8(lastPatch)) + ",\"changedBundles\":" + std::to_string(changed) + ",\"mappedBundles\":" + std::to_string(targets.size()) + ",\"refreshRequired\":true" +
-        ",\"restoredBundles\":" + std::to_string(restoredBundles.load()) + ",\"ignoredStaleUnloads\":" + std::to_string(ignoredStaleUnloads.load()) +
-        ",\"updatedOriginals\":" + std::to_string(updatedOriginals.load()) +
-        ",\"mouseCoalescing\":" + mouse() + ",\"window\":" + window() + "}";
+    if (detaching.load()) throw std::runtime_error("Unity is shutting down");
+    if (!canSwap) throw std::runtime_error("This game build does not expose the required single-Mod reload interfaces");
+    if (request == L"?launch") { restoreLaunch(); return describe(); }
+    if (!within(request, manifestFile.parent_path() / L"reloads")) throw std::runtime_error("Reload patch must be inside the active runtime's reload directory");
+    const auto patch = readManifest(request);
+    if (!patch.partial || normalized(patch.game) != normalized(executable)) throw std::runtime_error("Reload patch does not belong to this game");
+    // Files the loader verified for the launch, or that came with an earlier patch, are not read again.
+    static auto verified = readStamps(manifestFile);
+    auto stamps = verified;
+    verifyFiles(patch, stamps);
+    verified.merge(stamps);
+    applyPatch(patch);
+    return describe();
 }
 void serve() {
     // Managed operations register only for their own scope. Keeping this
     // server attached while waiting for a pipe makes IL2CPP shutdown wait for
     // a thread that will never detach.
+    WinHandle pipe(CreateNamedPipeW(pipeName(GetCurrentProcessId()).c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 65536, 65536, 0, nullptr));
+    if (pipe.value == INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot create the local reload endpoint");
+    std::string written;
     for (;;) {
-        ark::WinHandle pipe(CreateNamedPipeW(ark::pipeName(GetCurrentProcessId()).c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
-            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 65536, 65536, 0, nullptr));
-        if (pipe.value == INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot create the local reload endpoint");
-        ark::WinHandle event(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        WinHandle event(CreateEventW(nullptr, TRUE, FALSE, nullptr));
         OVERLAPPED connect{}; connect.hEvent = event.value;
-        auto connected = ConnectNamedPipe(pipe.value, &connect);
-        auto error = connected ? ERROR_SUCCESS : GetLastError();
-        if (error != ERROR_PIPE_CONNECTED) {
-            if (error != ERROR_IO_PENDING && !connected) continue;
-            WaitForSingleObject(event.value, INFINITE);
+        if (!ConnectNamedPipe(pipe.value, &connect)) {
+            const auto error = GetLastError();
+            if (error == ERROR_IO_PENDING) while (WaitForSingleObject(event.value, 5000) != WAIT_OBJECT_0) {
+                if (detaching.load()) continue;
+                updateWatch.look();
+                if (auto status = describe(); status != written) { writeStatus(status); written = std::move(status); }
+            } else if (error != ERROR_PIPE_CONNECTED) { DisconnectNamedPipe(pipe.value); Sleep(100); continue; }
         }
         std::string result;
         try {
             std::vector<wchar_t> bytes(32768);
-            auto size = ark::pipeRead(pipe.value, bytes.data(), static_cast<DWORD>(bytes.size() * sizeof(wchar_t)));
+            const auto size = pipeRead(pipe.value, bytes.data(), static_cast<DWORD>(bytes.size() * sizeof(wchar_t)));
             if (size < 2 || size % 2 || bytes[size / 2 - 1] != 0) throw std::runtime_error("Invalid reload message");
-            std::wstring request(bytes.data(), size / 2 - 1);
+            const std::wstring request(bytes.data(), size / 2 - 1);
             if (request.find(L'\0') != std::wstring::npos) throw std::runtime_error("Invalid reload path");
-            if (request.empty()) result = response();
-            else {
-                if (detaching.load()) throw std::runtime_error("Unity is shutting down");
-                if (!reloadAvailable) throw std::runtime_error("This game build does not expose the required single-Mod reload interfaces");
-                if (!ark::within(request, statusDirectory / L"reloads")) throw std::runtime_error("Reload patch must be inside the active runtime's reload directory");
-                auto patch = ark::readManifest(request, true);
-                if (!patch.partial || ark::normalized(patch.game) != ark::normalized(executable)) throw std::runtime_error("Reload patch does not belong to this game");
-                std::map<std::wstring, std::shared_ptr<Target>> changes;
-                for (const auto& entry : patch.entries) changes.emplace(ark::normalized(entry.source), entry.replacement.empty() ? nullptr : makeTarget(entry.replacement, entry.replacementHash, ark::normalized(entry.source)));
-                {
-                    std::lock_guard lock(stateMutex);
-                    auto next = targets;
-                    for (auto& [source, target] : changes) { if (target) next[source] = target; else next.erase(source); }
-                    targets.swap(next);
-                    lastPatch = patch.file.wstring();
-                }
-                result = response(changes.size());
-            }
-        } catch (const std::exception& error) { result = "{\"success\":false,\"error\":" + ark::jsonString(error.what()) + "}"; }
-        try { ark::pipeWrite(pipe.value, result.data(), static_cast<DWORD>(result.size())); char received = 0; ark::pipeRead(pipe.value, &received, 1); } catch (...) {}
+            result = answer(request);
+        } catch (const std::exception& error) {
+            result = Fields().add("success", false).add("error", error.what()).object();
+            journal(std::string("refused: ") + error.what());
+        }
+        try { pipeWrite(pipe.value, result.data(), static_cast<DWORD>(result.size())); char received = 0; pipeRead(pipe.value, &received, 1); } catch (...) {}
         DisconnectNamedPipe(pipe.value);
     }
 }
-template<class T> T api(HMODULE module, const char* name) {
-    auto result = reinterpret_cast<T>(GetProcAddress(module, name));
-    if (!result) throw std::runtime_error(std::string("Required IL2CPP export is missing: ") + name);
-    return result;
-}
 DWORD WINAPI reloadServer(void*) {
     try { serve(); }
-    catch (const std::exception& error) { ark::writeStatus(statusDirectory, "unsupported", error.what()); }
+    catch (const std::exception& error) { journal(std::string("the endpoint ended: ") + error.what()); }
     return 0;
 }
-int (*screenWidth)() = nullptr, (*screenHeight)() = nullptr;
-void (*setResolution)(int, int, int, int) = nullptr;
-SIZE renderSize() { return detaching.load() ? SIZE{} : SIZE{screenWidth(), screenHeight()}; }
+
+SIZE renderSize() { return detaching.load() ? SIZE{} : SIZE{engine.screenWidth(), engine.screenHeight()}; }
 void chooseResolution(SIZE size) {
     constexpr int windowedMode = 3;
-    if (!detaching.load()) setResolution(size.cx, size.cy, windowedMode, 0);
+    if (!detaching.load()) engine.setResolution(size.cx, size.cy, windowedMode, 0);
 }
 // Unity keeps PlayerPrefs under the two names in app.info.
 SIZE settingsResolution() {
     std::ifstream info(executable.parent_path() / (executable.stem().wstring() + L"_Data") / L"app.info");
     std::string company, product;
     if (!std::getline(info, company) || !std::getline(info, product)) return {};
-    const auto trimmed = [](std::string text) { while (!text.empty() && (text.back() == '\r' || text.back() == ' ')) text.pop_back(); return ark::wide(text); };
+    const auto trimmed = [](std::string text) { while (!text.empty() && (text.back() == '\r' || text.back() == ' ')) text.pop_back(); return wide(text); };
     const auto key = L"Software\\" + trimmed(company) + L"\\" + trimmed(product);
     std::string settings(64 * 1024, '\0');
     DWORD size = static_cast<DWORD>(settings.size());
     if (RegGetValueW(HKEY_CURRENT_USER, key.c_str(), L"common_setting_h2012961537", RRF_RT_REG_BINARY, nullptr, settings.data(), &size) != ERROR_SUCCESS) return {};
     settings.resize(size);
-    return ark::chosenResolution(settings);
+    return chosenResolution(settings);
+}
+
+// One of Unity's calls the runtime stands in front of, with the method of UnityEngine.AssetBundle that
+// makes it. A method the game was built without has no caller, so its call is left alone.
+struct Hook { const char* call; const char* method; int arguments; void* replacement; void** original; bool needed; };
+void installHooks() {
+    Hook hooks[] = {
+        {"UnityEngine.AssetBundle::LoadFromFile_Internal", "LoadFromFile_Internal", 3, reinterpret_cast<void*>(&loadBundle), reinterpret_cast<void**>(&engine.loadBundle), true},
+        {"UnityEngine.AssetBundle::Unload", "Unload", 1, reinterpret_cast<void*>(&unloadBundle), reinterpret_cast<void**>(&engine.unload), true},
+        {"UnityEngine.AssetBundle::LoadAsset_Internal", "LoadAsset_Internal", 2, reinterpret_cast<void*>(&loadAsset), reinterpret_cast<void**>(&engine.loadAsset), true},
+        {"UnityEngine.AssetBundle::LoadAssetAsync_Internal", "LoadAssetAsync_Internal", 2, reinterpret_cast<void*>(&loadAssetAsync), reinterpret_cast<void**>(&engine.loadAssetAsync), false},
+        {"UnityEngine.AssetBundle::LoadAssetWithSubAssets_Internal", "LoadAssetWithSubAssets_Internal", 2, reinterpret_cast<void*>(&loadSubAssets), reinterpret_cast<void**>(&engine.loadSubAssets), false},
+        {"UnityEngine.AssetBundle::LoadAssetWithSubAssetsAsync_Internal", "LoadAssetWithSubAssetsAsync_Internal", 2, reinterpret_cast<void*>(&loadSubAssetsAsync), reinterpret_cast<void**>(&engine.loadSubAssetsAsync), false},
+        {"UnityEngine.AssetBundle::LoadFromFileAsync_Internal", "LoadFromFileAsync_Internal", 3, reinterpret_cast<void*>(&loadBundleAsync), reinterpret_cast<void**>(&engine.loadBundleAsync), false},
+        {"UnityEngine.AssetBundleCreateRequest::get_assetBundle", "LoadFromFileAsync_Internal", 3, reinterpret_cast<void*>(&finishedBundle), reinterpret_cast<void**>(&engine.finishedBundle), false},
+    };
+    if (!vm.resolve(hooks[0].call)) throw BindingsNotReady("Waiting for Unity to register its calls");
+    bindEngine();
+    const auto type = findClass("UnityEngine", "AssetBundle"), object = findClass("UnityEngine", "Object");
+    if (const auto field = object && vm.fieldFromName && vm.fieldOffset ? vm.fieldFromName(object, "m_CachedPtr") : nullptr) nativeOffset = vm.fieldOffset(field);
+    prepareTargets();
+    std::string missing;
+    std::vector<void*> used;
+    bool complete = nativeOffset && engine.isMainThread && vm.methodName;
+    for (auto& hook : hooks) {
+        const auto address = vm.resolve(hook.call);
+        *hook.original = address;
+        if (type && !vm.methodFromName(type, hook.method, hook.arguments)) continue;
+        if (address && std::find(used.begin(), used.end(), address) == used.end() && MH_CreateHook(address, hook.replacement, hook.original) == MH_OK) { used.push_back(address); continue; }
+        *hook.original = address;
+        missing += std::string(missing.empty() ? "" : ", ") + hook.method;
+        if (&hook == hooks) throw std::runtime_error("Unity's call for loading a bundle cannot be observed; Mods are not applied");
+        if (hook.needed) complete = false;
+    }
+    // A bundle closed in another way than Unload would leave the game's wrapper pointing to it.
+    if (type && (vm.methodFromName(type, "UnloadAllAssetBundles", 1) || vm.methodFromName(type, "UnloadAsync", 1))) complete = false;
+    canSwap = complete;
+    for (const auto address : used) MH_QueueEnableHook(address);
+    if (MH_ApplyQueued() != MH_OK) throw std::runtime_error("Resource hook activation failed");
+    activeAfter = GetTickCount64() - processStart;
+    setState("active", std::string(canSwap ? "Bundles are redirected and follow patches" : "Bundles are redirected; this game build does not allow patches") + (missing.empty() ? "" : "; not observed: " + missing));
 }
 void initializeManagedRuntime() {
-    ark::writeStatus(statusDirectory, "initializing-managed", "Unity initialized; configuring resource hooks on a registered runtime thread");
     RuntimeThread attached;
     if (!attached) throw std::runtime_error("IL2CPP thread registration failed");
-    auto resolve = api<void* (*)(const char*)>(gameAssembly, "il2cpp_resolve_icall");
-    stringChars = api<decltype(stringChars)>(gameAssembly, "il2cpp_string_chars");
-    stringLength = api<decltype(stringLength)>(gameAssembly, "il2cpp_string_length");
-    stringNew = api<decltype(stringNew)>(gameAssembly, "il2cpp_string_new_utf16");
-    handleNew = api<decltype(handleNew)>(gameAssembly, "il2cpp_gchandle_new");
-    handleWeak = api<decltype(handleWeak)>(gameAssembly, "il2cpp_gchandle_new_weakref");
-    handleTarget = api<decltype(handleTarget)>(gameAssembly, "il2cpp_gchandle_get_target");
-    handleFree = api<decltype(handleFree)>(gameAssembly, "il2cpp_gchandle_free");
-    unbox = api<decltype(unbox)>(gameAssembly, "il2cpp_object_unbox");
-    auto assemblies = api<const void** (*)(void*, size_t*)>(gameAssembly, "il2cpp_domain_get_assemblies");
-    auto image = api<void* (*)(const void*)>(gameAssembly, "il2cpp_assembly_get_image");
-    auto klass = api<void* (*)(void*, const char*, const char*)>(gameAssembly, "il2cpp_class_from_name");
-    auto method = api<const void* (*)(void*, const char*, int)>(gameAssembly, "il2cpp_class_get_method_from_name");
-    size_t count = 0; auto all = assemblies(runtimeDomain, &count);
-    for (size_t i = 0; i < count; ++i) {
-        if (auto type = klass(image(all[i]), "UnityEngine", "AssetBundle")) { loadMethod = method(type, "LoadFromFile_Internal", 3); unloadMethod = method(type, "Unload", 1); }
-        if (auto type = klass(image(all[i]), "UnityEngine", "AsyncOperation")) doneMethod = method(type, "get_isDone", 0);
-    }
-    reloadAvailable = loadMethod && unloadMethod && doneMethod;
-    struct Hook { const char* name; void* replacement; void** original; } hooks[] = {
-        {"UnityEngine.AssetBundle::LoadFromFile_Internal(System.String,System.UInt32,System.UInt64)", reinterpret_cast<void*>(&loadSync), reinterpret_cast<void**>(&originalSync)},
-        {"UnityEngine.AssetBundle::LoadFromFileAsync_Internal(System.String,System.UInt32,System.UInt64)", reinterpret_cast<void*>(&loadAsync), reinterpret_cast<void**>(&originalAsync)},
-        {"UnityEngine.AssetBundleCreateRequest::get_assetBundle()", reinterpret_cast<void*>(&getBundle), reinterpret_cast<void**>(&originalGetBundle)},
-        {"UnityEngine.AssetBundle::Unload(System.Boolean)", reinterpret_cast<void*>(&unload), reinterpret_cast<void**>(&originalUnload)},
-        {"UnityEngine.AssetBundle::LoadAsset_Internal(System.String,System.Type)", reinterpret_cast<void*>(&loadAsset), reinterpret_cast<void**>(&originalAsset)},
-        {"UnityEngine.AssetBundle::LoadAssetAsync_Internal(System.String,System.Type)", reinterpret_cast<void*>(&loadAssetAsync), reinterpret_cast<void**>(&originalAssetAsync)},
-        {"UnityEngine.AssetBundle::LoadAssetWithSubAssets_Internal(System.String,System.Type)", reinterpret_cast<void*>(&subAssets), reinterpret_cast<void**>(&originalSubAssets)},
-        {"UnityEngine.AssetBundle::LoadAssetWithSubAssetsAsync_Internal(System.String,System.Type)", reinterpret_cast<void*>(&subAssetsAsync), reinterpret_cast<void**>(&originalSubAssetsAsync)}
-    };
-    std::vector<void*> addresses;
-    for (const auto& hook : hooks) addresses.push_back(resolve(hook.name));
-    if (!addresses[0] || !addresses[1]) throw BindingsNotReady("Waiting for Unity AssetBundle internal-call registration");
-    screenWidth = reinterpret_cast<int(*)()>(resolve("UnityEngine.Screen::get_width"));
-    screenHeight = reinterpret_cast<int(*)()>(resolve("UnityEngine.Screen::get_height"));
-    setResolution = reinterpret_cast<void(*)(int, int, int, int)>(resolve("UnityEngine.Screen::SetResolution"));
-    if (screenWidth && screenHeight) ark::setEngineScreen({&renderSize, &settingsResolution, setResolution ? &chooseResolution : nullptr});
-    for (const auto& entry : startupManifest.entries) targets.emplace(ark::normalized(entry.source), makeTarget(entry.replacement, entry.replacementHash, ark::normalized(entry.source)));
-    for (size_t i = 2; i < addresses.size(); ++i) {
-        if (!addresses[i] || std::find(addresses.begin(), addresses.begin() + i, addresses[i]) != addresses.begin() + i) reloadAvailable = false;
-    }
-    for (size_t i = 0; i < (reloadAvailable ? addresses.size() : 2); ++i) {
-        if (!addresses[i] || MH_CreateHook(addresses[i], hooks[i].replacement, hooks[i].original) != MH_OK) {
-            if (i < 2) {
-                for (size_t j = 0; j < i; ++j) MH_RemoveHook(addresses[j]);
-                throw std::runtime_error("AssetBundle file interfaces are unavailable; resource hooks were not activated");
-            }
-            for (size_t j = 2; j < i; ++j) MH_RemoveHook(addresses[j]);
-            reloadAvailable = false;
-            break;
-        }
-    }
-    for (size_t i = 0; i < (reloadAvailable ? addresses.size() : 2); ++i) MH_QueueEnableHook(addresses[i]);
-    if (MH_ApplyQueued() != MH_OK) throw std::runtime_error("Resource hook activation failed");
+    bindVm(gameAssembly);
+    installHooks();
+    if (engine.screenWidth && engine.screenHeight) setEngineScreen({&renderSize, &settingsResolution, engine.setResolution ? &chooseResolution : nullptr});
     HANDLE server = CreateThread(nullptr, 0, reloadServer, nullptr, 0, nullptr);
     if (!server) throw std::runtime_error("Could not start the reload endpoint");
     CloseHandle(server);
-    ark::writeStatus(statusDirectory, "active", reloadAvailable ? "Scoped reload protocol 2 active; initialized after Unity on a registered runtime thread." : "AssetBundle redirection active; this game build does not expose scoped reload interfaces.");
+}
+std::wstring option(const wchar_t* name) {
+    wchar_t value[16]{};
+    const auto length = GetEnvironmentVariableW(name, value, 16);
+    return length < 16 ? std::wstring(value, length) : std::wstring();
 }
 DWORD WINAPI initialize(void*) {
     try {
@@ -511,51 +313,57 @@ DWORD WINAPI initialize(void*) {
         if (_wcsicmp(executable.filename().c_str(), L"Arknights.exe")) return 0;
         auto length = GetEnvironmentVariableW(L"QAQR_ARKNIGHTS_MANIFEST", location, 32768);
         if (!length || length >= 32768) return 0;
+        const auto folder = fs::path(location).parent_path().parent_path();
         // Before anything that takes time: the engine is about to create its window.
-        wchar_t resize[2]{};
-        if (GetEnvironmentVariableW(L"QAQR_ARKNIGHTS_RESIZABLE_WINDOW", resize, 2) == 1 && resize[0] == L'1') {
+        if (option(L"QAQR_ARKNIGHTS_RESIZABLE_WINDOW") == L"1") {
             HMODULE module = nullptr;
             if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                reinterpret_cast<LPCWSTR>(&ark::startWindowResize), &module)) ark::startWindowResize(ark::fs::path(location).parent_path().parent_path() / L"game-window.txt");
+                reinterpret_cast<LPCWSTR>(&startWindowResize), &module)) startWindowResize(folder / L"game-window.txt");
         }
-        // ArkLoader validates before CreateProcess. Rehashing here delays hook
-        // installation while Unity is already starting to load resources.
-        startupManifest = ark::readManifest(location, false);
-        if (startupManifest.partial || ark::normalized(startupManifest.game) != ark::normalized(executable)) return 0;
-        statusDirectory = startupManifest.file.parent_path();
-        wchar_t coalesce[2]{};
-        if (GetEnvironmentVariableW(L"QAQR_ARKNIGHTS_COALESCE_MOUSE", coalesce, 2) == 1 && coalesce[0] == L'1') ark::startMouseCoalescing();
-        ark::writeStatus(statusDirectory, "waiting-module", "Waiting for GameAssembly; no managed APIs have been called");
-        for (int attempt = 0; attempt < 600 && !gameAssembly; ++attempt) { gameAssembly = GetModuleHandleW(L"GameAssembly.dll"); if (!gameAssembly) Sleep(100); }
+        // ArkLoader verified the files before it started the game. Looking at them again would
+        // delay the hooks while Unity is already starting to load resources.
+        auto manifest = readManifest(location);
+        if (manifest.partial || normalized(manifest.game) != normalized(executable)) return 0;
+        manifestFile = manifest.file;
+        useManifest(std::move(manifest));
+        openJournal(folder);
+        journal(std::string("runtime ") + version + " (" + commit + ")");
+        if (option(L"QAQR_ARKNIGHTS_COALESCE_MOUSE") == L"1") startMouseCoalescing();
+        if (option(L"QAQR_ARKNIGHTS_SYSTEM_CURSOR") == L"1") { systemCursor = true; refuseCursor(true); }
+        liveSwap = option(L"QAQR_ARKNIGHTS_LIVE_SWAP") != L"0";
+        screenRefresh = option(L"QAQR_ARKNIGHTS_SCREEN_REFRESH") == L"1";
+        setPatching(liveSwap, screenRefresh);
+        if (const int limit = _wtoi(option(L"QAQR_ARKNIGHTS_BACKGROUND_FPS").c_str()); limit >= 5 && limit <= 120) backgroundRate.setLimit(limit);
+        memoryRead = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        setState("waiting-module", "Waiting for GameAssembly; no managed APIs have been called");
+        for (int attempt = 0; attempt < 6000 && !gameAssembly; ++attempt) { gameAssembly = GetModuleHandleW(L"GameAssembly.dll"); if (!gameAssembly) Sleep(10); }
         if (!gameAssembly) throw std::runtime_error("GameAssembly.dll did not load");
         // Resolving exports is native-only. All managed setup runs after init
         // returns, or at a later VM invocation if the DLL was injected late.
-        domainGet = api<decltype(domainGet)>(gameAssembly, "il2cpp_domain_get");
-        threadCurrent = api<decltype(threadCurrent)>(gameAssembly, "il2cpp_thread_current");
-        threadAttach = api<decltype(threadAttach)>(gameAssembly, "il2cpp_thread_attach");
-        threadDetach = api<decltype(threadDetach)>(gameAssembly, "il2cpp_thread_detach");
-        auto call = api<decltype(invoke)>(gameAssembly, "il2cpp_runtime_invoke");
+        bindStartup(gameAssembly);
+        const auto call = GetProcAddress(gameAssembly, "il2cpp_runtime_invoke"), shutdown = GetProcAddress(gameAssembly, "il2cpp_shutdown");
+        if (!call) throw std::runtime_error("Required IL2CPP export is missing: il2cpp_runtime_invoke");
         if (MH_Initialize() != MH_OK) throw std::runtime_error("Hook initialization failed");
-        if (MH_CreateHook(reinterpret_cast<void*>(call), reinterpret_cast<void*>(&invokeManaged), reinterpret_cast<void**>(&invoke)) != MH_OK ||
-            MH_QueueEnableHook(reinterpret_cast<void*>(call)) != MH_OK) throw std::runtime_error("Could not observe the managed runtime entry");
-        auto init = GetProcAddress(gameAssembly, "il2cpp_init");
-        auto initUtf16 = GetProcAddress(gameAssembly, "il2cpp_init_utf16");
-        auto shutdown = GetProcAddress(gameAssembly, "il2cpp_shutdown");
-        if (shutdown) {
-            if (MH_CreateHook(reinterpret_cast<void*>(shutdown), reinterpret_cast<void*>(&shutdownRuntime), reinterpret_cast<void**>(&originalShutdown)) != MH_OK ||
-                MH_QueueEnableHook(reinterpret_cast<void*>(shutdown)) != MH_OK) throw std::runtime_error("Could not observe managed runtime shutdown");
-        }
-        if (init && MH_CreateHook(reinterpret_cast<void*>(init), reinterpret_cast<void*>(&initializeUtf8), reinterpret_cast<void**>(&originalInit)) == MH_OK) MH_QueueEnableHook(reinterpret_cast<void*>(init));
-        if (initUtf16 && initUtf16 != init && MH_CreateHook(reinterpret_cast<void*>(initUtf16), reinterpret_cast<void*>(&initializeUtf16), reinterpret_cast<void**>(&originalInitUtf16)) == MH_OK) MH_QueueEnableHook(reinterpret_cast<void*>(initUtf16));
-        ark::writeStatus(statusDirectory, "waiting-managed-init", "Waiting for Unity to initialize IL2CPP; domain_get has not been called");
+        const auto observe = [](FARPROC address, void* replacement, void** original) {
+            return address && MH_CreateHook(reinterpret_cast<void*>(address), replacement, original) == MH_OK && MH_QueueEnableHook(reinterpret_cast<void*>(address)) == MH_OK;
+        };
+        if (!observe(call, reinterpret_cast<void*>(&invokeManaged), reinterpret_cast<void**>(&vm.invoke))) throw std::runtime_error("Could not observe the managed runtime entry");
+        if (shutdown && !observe(shutdown, reinterpret_cast<void*>(&shutdownRuntime), reinterpret_cast<void**>(&originalShutdown))) throw std::runtime_error("Could not observe managed runtime shutdown");
+        const auto init = GetProcAddress(gameAssembly, "il2cpp_init"), initUtf16 = GetProcAddress(gameAssembly, "il2cpp_init_utf16");
+        observe(init, reinterpret_cast<void*>(&initializeUtf8), reinterpret_cast<void**>(&originalInit));
+        if (initUtf16 != init) observe(initUtf16, reinterpret_cast<void*>(&initializeUtf16), reinterpret_cast<void**>(&originalInitUtf16));
+        updateWatch.start();
+        setState("waiting-managed-init", "Waiting for Unity to initialize IL2CPP; domain_get has not been called");
         if (MH_ApplyQueued() != MH_OK) throw std::runtime_error("Runtime observer activation failed");
-    } catch (const std::exception& error) { if (!statusDirectory.empty()) ark::writeStatus(statusDirectory, "unsupported", error.what()); }
+        // Thousands of files are asked for their times here, not on the game's main thread.
+        prepareTargets();
+    } catch (const std::exception& error) { setState("unsupported", error.what()); }
     return 0;
 }
 }
 extern "C" __declspec(dllexport) const char* QAQR_RuntimeProtocol() { return "qaqr-arknights-bundles-2"; }
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
-    if (reason == DLL_PROCESS_DETACH) { detaching.store(true); ark::stopWindowResize(); }
-    if (reason == DLL_PROCESS_ATTACH) { DisableThreadLibraryCalls(instance); HANDLE thread = CreateThread(nullptr, 0, initialize, nullptr, 0, nullptr); if (thread) CloseHandle(thread); }
+    if (reason == DLL_PROCESS_DETACH) { ark::detaching.store(true); ark::stopWindowResize(); }
+    if (reason == DLL_PROCESS_ATTACH) { processStart = GetTickCount64(); DisableThreadLibraryCalls(instance); HANDLE thread = CreateThread(nullptr, 0, initialize, nullptr, 0, nullptr); if (thread) CloseHandle(thread); }
     return TRUE;
 }
