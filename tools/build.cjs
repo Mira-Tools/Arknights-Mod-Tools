@@ -130,7 +130,7 @@ for (const entry of fs.readdirSync(dist, { recursive: true, withFileTypes: true 
 }
 const capabilities = [
   // Builds and the loader.
-  'current-pc-bundle-rebuild', 'incremental-bundle-validation-v1', 'manifest-error-v1', 'incremental-bundle-build-v9', 'in-place-bundle-build-v1',
+  'current-pc-bundle-rebuild', 'incremental-bundle-validation-v1', 'manifest-error-v1', 'incremental-bundle-build-v10', 'in-place-bundle-build-v1',
   'assetbundle-file-redirection', 'single-mod-reload-v2', 'multi-mod-reload-v1', 'binding-check-v1', 'partial-bindings-v1', 'matching-bundle-files-v1',
   'explicit-resources-v1', 'path-ids-v1', 'object-patches-v1', 'audio-build-v1', 'bundle-variants-v1', 'texture-hd-v1', 'texture-store-v1', 'enhance-v1',
   // The running game.

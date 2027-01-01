@@ -487,6 +487,8 @@ class Writer:
             stored = textures.stored(data) if kind == 'Texture2D' else clip_data(data) if kind == 'AudioClip' else script_bytes(data)
             if hashlib.sha256(stored).digest() != digest:
                 raise ValueError(f'{kind} round-trip check failed')
+            if kind == 'Texture2D' and len(data.get_image_data()) < textures.bytes_read(data.m_Width, data.m_Height, data.m_TextureFormat, data.m_MipCount):
+                raise ValueError('The game would read past the end of a texture')
         self.kinds = Counter(checked[oid].type.name for oid in self.expected)
         bundle = next(iter(env.files.values()))
         for name, offset, size, digest in neighbours:
@@ -502,7 +504,7 @@ def build_one(task):
         return None, {'pages': writer.pages.rows}
     return encoded, {
         'source': task['sourcePath'], 'replacement': 'bundles/' + task['relative'], 'sourceSha256': task['originalHash'],
-        'replacementSha256': hashlib.sha256(encoded).hexdigest(), 'outputKey': task['outputKey'], 'textureLayout': 9,
+        'replacementSha256': hashlib.sha256(encoded).hexdigest(), 'outputKey': task['outputKey'], 'textureLayout': 9, 'wholeChains': True,
         'resources': writer.changed, 'logical': task['relative'], 'inputs': sorted({item['name'] for item in task['items']}),
         'assets': task['assets'], 'pages': writer.pages.rows, 'pictures': writer.pictures, '_whole': writer.whole,
         '_stats': {'originalBytes': Path(task['original']).stat().st_size, 'outputBytes': len(encoded), 'objects': dict(writer.kinds), 'enhancedTextures': writer.enlarged}}

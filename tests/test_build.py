@@ -273,6 +273,37 @@ class Library(unittest.TestCase):
         off = self.build(mods, quality={'mode': 'off'})
         self.assertEqual((self.objects(off)[self.ids['painting']].read().m_Width, off['missingTextures']), (256, []))
 
+    def test_enlarged_pages_have_room_for_every_level_the_game_reads(self):
+        import enhance
+        mods = [self.painting(4), self.mod('chibi', {'front.png': (drawing(PAGE, 5), OPERATOR, 'front_char_001_test.png')})]
+        plain = self.build(mods)
+        enhance.run({'runtime': str(self.runtime), 'gamePath': str(self.game), 'mode': 'quality', 'queue': plain['missingTextures']}, engine.Lanczos())
+
+        def enlarged(result):
+            found = [obj.read() for obj in self.objects(result).values() if obj.type.name == 'Texture2D']
+            return [texture for texture in found if texture.m_MipCount > 1]
+        ready = self.build(mods)
+        # 512 x 512 in BC7 down to a single pixel, as Unity's CalculateImageMipMapSize has it.
+        self.assertEqual(textures.chain_bytes(512, 512, 25), 349552)
+        for texture in enlarged(ready):
+            data = texture.get_image_data()
+            self.assertEqual((len(data), texture.m_StreamData.size, texture.m_CompleteImageSize), (textures.chain_bytes(texture.m_Width, texture.m_Height, 25),) * 3)
+            self.assertEqual(len(textures.stored(texture)), textures.chain_bytes(texture.m_Width, texture.m_Height, 25, 2))
+        self.assertEqual(len(enlarged(ready)), 2)
+
+        # Bundles of before are made again, with the pages they have. The others stay.
+        voice = self.mod('voice', {'CN_001.wav': (audio.wav(bytes(8000), 32000, 1), VOICE)})
+        self.build([*mods, voice])
+        index = self.runtime / 'PC-Bundles/bundle-index.json'
+        data = json.loads(index.read_text(encoding='utf-8'))
+        for entry in data['bundles']:
+            del entry['wholeChains']
+        index.write_text(json.dumps(data), encoding='utf-8')
+        TextureStore(self.runtime).trim(0)
+        again = self.build([*mods, voice])
+        self.assertEqual((again['rebuildReasons'], again['reusedBundleCount'], again['missingTextures'], len(enlarged(again))), ({'incompleteTextures': 1}, 1, [], 2))
+        self.assertEqual(self.build([*mods, voice])['reusedBundleCount'], 2)
+
     def test_a_patch_with_enlarged_pages_is_made_once_while_the_library_still_has_the_plain_bundle(self):
         import enhance
         mod = self.painting()

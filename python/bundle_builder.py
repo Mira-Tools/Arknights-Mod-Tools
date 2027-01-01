@@ -27,10 +27,11 @@ from pc_layout import (CHARACTER, bundle_assets, character_hints, checked_file, 
 from quality import bundle_quality, page_enabled
 from texture_pairs import companions, stock_effect
 from texture_store import LIMIT as TEXTURE_LIMIT, TextureStore
-from variants import LIMIT as VARIANT_LIMIT, Variants, link
+from variants import LIMIT as VARIANT_LIMIT, Variants, link, readable
 from worker import normalized
 
 # The same inputs give another bundle: raise it with the incremental-bundle-build-vN capability.
+# Version 10 only makes the bundles anew that `variants.readable` refuses, so all others stay.
 GENERATION = 9
 MAX_BUNDLES = 65536
 PARTIAL_INDEX = 'bundle-index.partial.jsonl'
@@ -642,6 +643,9 @@ class Build:
             found.append((kept[0], lambda: kept[1]))
         # The same bundle may exist without and with the pages that were enlarged since.
         for entry, place in found:
+            if not readable(entry):
+                reason = 'incompleteTextures'
+                continue
             try:
                 file = place()
                 if not file.is_file() or self.hashes.digest(file) != entry['replacementSha256']:
@@ -734,13 +738,17 @@ class Build:
             make.append({'relative': relative, 'original': str(file), 'originalHash': content, 'sourcePath': source, 'outputKey': key, 'aliases': [
                 (stem, sorted(paths)) for stem, paths in self.aliases.get(relative.casefold(), [])], 'items': [self.task_item(item, whole) for item in group],
                 'rule': self.rule(relative), 'mode': self.mode, 'originalHD': self.own_art(relative), 'runtime': str(self.runtime) if self.runtime else None,
-                'assets': self.remembered_assets(relative), 'donors': self.donors(relative)})
+                'assets': self.remembered_assets(relative), 'donors': self.donors(relative, key)})
         return make, reuse, removed
 
-    def donors(self, relative):
+    def donors(self, relative, key):
         """Earlier bundles: where each may be by now, its hash, its enlarged pages and its pictures."""
+        entries = list(self.cache.get(relative.casefold(), []))
+        kept = self.variants.get(key)
+        if kept and not readable(kept[0]):
+            entries.append((kept[0], self.variants.root))
         return [([str(root / entry['replacement']), *([str(self.variants.root / f"{entry.get('outputKey')}.ab")] if self.variants.root else [])], entry['replacementSha256'], entry.get('pages', []), entry.get('pictures', []))
-                for entry, root in self.cache.get(relative.casefold(), []) if entry.get('pictures') or any(page.get('have') for page in entry.get('pages', []))]
+                for entry, root in entries if entry.get('pictures') or any(page.get('have') for page in entry.get('pages', []))]
 
     def _holds(self, relative, rows):
         """Whether an earlier build has any of these pages. The store lets go of what a bundle holds."""

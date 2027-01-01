@@ -26,6 +26,12 @@ def enlarged(entry):
     return sum(bool(page.get('have')) for page in entry.get('pages', []))
 
 
+def readable(entry):
+    """Whether the game can show the enlarged pages of a bundle. The first ones were stored without
+    the room for the mip levels the game reads, see `textures.bytes_read`."""
+    return bool(entry.get('wholeChains')) or not enlarged(entry)
+
+
 class Variants:
     def __init__(self, runtime):
         self.root = Path(runtime) / 'Variants' if runtime else None
@@ -53,7 +59,7 @@ class Variants:
             self.root.mkdir(parents=True, exist_ok=True)
             # The same key with other contents: enlarged pages arrived meanwhile.
             present = self.get(key)
-            if present and enlarged(present[0]) > enlarged(entry):
+            if present and readable(present[0]) and enlarged(present[0]) > enlarged(entry):
                 return False
             if not present or present[0].get('replacementSha256') != entry.get('replacementSha256'):
                 temporary = self.root / f'{key}.{os.getpid()}.new'

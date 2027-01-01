@@ -33,6 +33,22 @@ class Blocks:
         return self.width, self.height
 
 
+def level_bytes(width, height, kind):
+    return (-(-width // 4)) * (-(-height // 4)) * 16 if kind == TextureFormat.BC7 else width * height * 4
+
+
+def chain_bytes(width, height, kind, levels=None):
+    """Bytes of the first mip levels of a texture, or of all of them down to a single pixel."""
+    return sum(level_bytes(max(1, width >> level), max(1, height >> level), kind) for level in range(levels or max(width, height).bit_length()))
+
+
+def bytes_read(width, height, kind, levels):
+    """What the game reads of a texture that is stored this way. Once there is more than one level it
+    reads all of them, whatever m_MipCount says (Texture2D::UpdateFileTextureUploadInstruction), and
+    a read that passes the end of the stream file leaves the picture empty."""
+    return chain_bytes(width, height, kind, None if levels > 1 else 1)
+
+
 def padded(image, step=4):
     """The picture with its right and upper edge repeated to sides that are multiples of `step`."""
     width, height = (-(-side // step) * step for side in image.size)
@@ -92,9 +108,11 @@ def picture(blocks):
 
 def write(texture, blocks, streams):
     """Gives a Texture2D new contents. The object is complete when the streams are finished."""
+    # The levels that are left out are zeros, which the game reads and never shows.
+    data = blocks.data + bytes(max(0, bytes_read(*blocks.size, blocks.format, blocks.mips) - len(blocks.data)))
     texture.m_Width, texture.m_Height = blocks.size
     texture.m_TextureFormat, texture.m_MipCount = blocks.format, blocks.mips
-    texture.m_CompleteImageSize = len(blocks.data)
+    texture.m_CompleteImageSize = len(data)
     settings = texture.m_TextureSettings
     if blocks.mips > 1:
         settings.m_FilterMode = TRILINEAR
@@ -106,11 +124,11 @@ def write(texture, blocks, streams):
     place = texture.m_StreamData
     if place and streams.holds(place.path):
         def placed(offset):
-            place.offset, place.size = offset, len(blocks.data)
+            place.offset, place.size = offset, len(data)
             texture.save()
-        streams.replace(place.path, place.offset, place.size, blocks.data, placed)
+        streams.replace(place.path, place.offset, place.size, data, placed)
     else:
-        texture.image_data = blocks.data
+        texture.image_data = data
         if place:
             place.path, place.offset, place.size = '', 0, 0
         texture.save()
@@ -118,4 +136,7 @@ def write(texture, blocks, streams):
 
 def stored(texture):
     """The bytes a Texture2D shows, from the object or its stream."""
-    return bytes(texture.get_image_data())
+    data, kind = bytes(texture.get_image_data()), texture.m_TextureFormat
+    if texture.m_MipCount > 1 and kind in (TextureFormat.BC7, TextureFormat.RGBA32):
+        return data[:chain_bytes(texture.m_Width, texture.m_Height, kind, texture.m_MipCount)]
+    return data
