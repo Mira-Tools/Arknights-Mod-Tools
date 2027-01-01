@@ -940,6 +940,7 @@ class Build:
                 if in_place:
                     report('build', done, len(make))
             built = [entry for entry in self.pool.run(make_bundle, make, made) if 'replacement' in entry]
+            self.store.used({page['have'] for entry in built for page in entry.get('pages', []) if page.get('have')})
             if bad:
                 first, *others = bad
                 if self.skip:
