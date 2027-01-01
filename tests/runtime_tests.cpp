@@ -284,11 +284,34 @@ void answers(const fs::path& a) {
     check(has(lines, " loaded: a.ab\n") && !has(lines, "loaded: many/"), "The log does not name the replaced bundles the game opened");
 }
 void keepsComfort(const fs::path& a) {
-    const auto bundle = open(a);
-    refuseCursor(true);
-    check(!loadAsset(bundle, new std::wstring(L"dyn/mouse/pc_mouse_mgr.prefab"), &fake::gameObject) && show(bundle), "More or less than the cursor was refused");
-    refuseCursor(false);
+    fake::Content content{L"cursor.bin", 1};
+    content.cursor = true;
+    const auto cursor = bundleFile(a.parent_path() / L"anon/cursor.bin", content);
+    auto bundle = open(cursor);
+    check(bundle && loadAsset(bundle, new std::wstring(L"pc_mouse_mgr"), &fake::gameObject), "The cursor was refused without being asked to");
     unloadBundle(bundle, true);
+    refuseCursor(true);
+    check(!open(cursor) && !open(cursor) && fake::opened.empty(), "The bundle with the cursor was given to the game or left open");
+    check(has(send(L""), "\"refusedCursor\":2"), "The refusals are not in the status");
+    // Known by its own name as well as by what it holds.
+    const auto name = std::exchange(engine.name, nullptr);
+    check(!open(cursor), "The bundle with the cursor is not known by its contents");
+    engine.name = name;
+    const auto holds = std::exchange(engine.contains, nullptr);
+    check(!open(cursor) && fake::opened.empty(), "The bundle with the cursor is not known by its name");
+    engine.contains = holds;
+    bundle = open(a);
+    check(show(bundle), "More than the cursor was refused");
+    unloadBundle(bundle, true);
+    // An engine that answers in another way than expected must not cost the game its bundles.
+    for (const auto answer : {static_cast<bool (*)(void*, void*)>(nullptr), static_cast<bool (*)(void*, void*)>([](void*, void*) { return true; })}) {
+        const auto contains = std::exchange(engine.contains, answer);
+        bundle = open(a);
+        engine.contains = contains;
+        check(show(bundle), "A bundle was refused on an answer that means nothing");
+        unloadBundle(bundle, true);
+    }
+    refuseCursor(false);
 
     BackgroundRate rate;
     rate.step(false); rate.step(false);

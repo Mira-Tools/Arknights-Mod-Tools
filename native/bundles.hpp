@@ -21,7 +21,7 @@ void prepareTargets();
 // bundle. `refresh`: what is on screen follows too. `patience`: milliseconds an open bundle waits for the
 // game to stop loading before it is left to the next opening as well.
 void setPatching(bool live, bool refresh, unsigned long long patience = 20'000);
-// Keeps the game's cursor pictures from it, which leaves the system's cursor.
+// Keeps the bundle with the game's cursor from it, which leaves the system's cursor.
 void refuseCursor(bool refuse);
 
 // What the engine calls run instead.

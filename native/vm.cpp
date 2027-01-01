@@ -58,6 +58,7 @@ void bindVm(HMODULE module) {
     bind(module, vm.objectHeader, "il2cpp_object_header_size");
 }
 void bindEngine() {
+    call(engine.contains, "UnityEngine.AssetBundle::Contains");
     call(engine.isDone, "UnityEngine.AsyncOperation::get_isDone");
     call(engine.requestedAsset, "UnityEngine.AssetBundleRequest::GetResult");
     call(engine.isLoading, "UnityEngine.Application::get_isLoadingLevel");

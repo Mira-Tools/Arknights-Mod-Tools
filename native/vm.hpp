@@ -57,6 +57,7 @@ struct Engine {
     void (*unload)(void* bundle, bool destroyObjects) = nullptr;
     LoadAsset loadAsset = nullptr, loadAssetAsync = nullptr, loadSubAssets = nullptr, loadSubAssetsAsync = nullptr;
 
+    bool (*contains)(void* bundle, void* name) = nullptr;
     bool (*isDone)(void* operation) = nullptr;
     void* (*requestedAsset)(void* request) = nullptr;
     bool (*isLoading)() = nullptr;  // anything is loaded or queued: scenes, assets, the search for unused ones

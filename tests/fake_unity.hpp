@@ -41,7 +41,7 @@ struct Prefab : Object { std::vector<Object*> parts; Object *art = nullptr, *bod
 struct Request : Object { bool done = false; Object* result = nullptr; };
 
 // What a bundle file holds.
-struct Content { std::wstring identity; int art = 0, artSize = 512, body = 0; std::string skeleton = "bones"; float outline = 0; int depth = 0; };
+struct Content { std::wstring identity; int art = 0, artSize = 512, body = 0; std::string skeleton = "bones"; float outline = 0; int depth = 0; bool cursor = false; };
 struct NativeBundle : Native { Content content; Prefab* prefab = nullptr; bool open = true; Object* wrapper = nullptr; };
 
 inline std::map<std::filesystem::path, Content> files;
@@ -96,6 +96,7 @@ inline void* load(void* path, uint32_t, uint64_t) {
     if (found == files.end() || !opened.insert(found->second.identity).second) return nullptr;
     ++openings;
     auto native = new NativeBundle; native->content = found->second;
+    native->name = native->content.cursor ? L"init/mouse/pc_mouse_mgr.ab" : L"pages/a.ab";
     return native->wrapper = new Object{&bundle, native};
 }
 // What Unity does to an object nothing seems to use.
@@ -114,10 +115,17 @@ inline void unload(void* wrapper, bool) {
 inline void* read(void* wrapper, void* name, void*) {
     const auto native = behind(wrapper);
     if (!native || !native->open) throw std::runtime_error("A stale wrapper reached Unity");
-    if (*static_cast<std::wstring*>(name) != L"dyn/prefab") return nullptr;
+    // The one with the cursor gives it by any name, as the game gets it once the bundle is open.
+    if (!native->content.cursor && *static_cast<std::wstring*>(name) != L"dyn/prefab") return nullptr;
     if (!native->prefab) native->prefab = build(native->content);
     if (afterReading) afterReading();
     return native->prefab;
+}
+inline bool contains(void* wrapper, void* name) {
+    const auto native = behind(wrapper);
+    if (!native || !native->open) throw std::runtime_error("A stale wrapper reached Unity");
+    const auto& wanted = *static_cast<std::wstring*>(name);
+    return native->content.cursor ? wanted == L"dyn/mouse/pc_mouse_mgr.prefab" : wanted == L"dyn/prefab";
 }
 inline void* readLater(void* wrapper, void* name, void* type) {
     auto made = new Request; made->type = &request; made->result = static_cast<Object*>(read(wrapper, name, type));
@@ -189,7 +197,7 @@ inline void install() {
     vm.arrayHeader = [] { return static_cast<uint32_t>(offsetof(Array, items)); };
     vm.objectHeader = [] { return 16u; };
 
-    engine.loadBundle = load; engine.unload = unload; engine.loadAsset = read; engine.loadAssetAsync = readLater;
+    engine.loadBundle = load; engine.unload = unload; engine.loadAsset = read; engine.loadAssetAsync = readLater; engine.contains = contains;
     engine.isDone = [](void* value) { return static_cast<Request*>(value)->done; };
     engine.requestedAsset = [](void* value) -> void* { return static_cast<Request*>(value)->result; };
     engine.isLoading = [] { return loading; };

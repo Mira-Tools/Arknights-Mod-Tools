@@ -83,7 +83,7 @@ std::deque<Waiting> waiting;
 std::deque<Failure> failures;
 Patch lastPatch;
 fs::path lastPatchFile;
-size_t totalLoads = 0, redirectedLoads = 0, outdatedLoads = 0, failedLoads = 0, updatedOriginals = 0, refusedReads = 0, patches = 0;
+size_t totalLoads = 0, redirectedLoads = 0, outdatedLoads = 0, failedLoads = 0, updatedOriginals = 0, refusedCursors = 0, patches = 0;
 
 std::atomic_size_t hookErrors = 0;
 std::atomic_bool cursorRefused = false;
@@ -300,6 +300,7 @@ enum class Reading { Now, Later, Several };
 void noteRead(const LoadedRef& entry, void* name, void* type, void* result, Reading how) {
     static std::map<void*, std::shared_ptr<Managed>> types;
     const auto asset = text(name);
+    if (cursorRefused && asset.ends_with(L"pc_mouse_mgr")) journal("the game's cursor came through: " + utf8(entry->name));
     {
         std::lock_guard lock(mutex);
         auto& note = noteSeen(entry->name);
@@ -326,19 +327,9 @@ void noteRead(const LoadedRef& entry, void* name, void* type, void* result, Read
 void* readAsset(Engine::LoadAsset original, void* bundle, void* name, void* type, Reading how) {
     RuntimeThread thread;
     LoadedRef entry;
-    bool refused = false;
-    if (thread) attempt("reading an asset", [&] {
-        if (cursorRefused && text(name).find(L"mouse/pc_mouse_mgr") != std::wstring::npos) {
-            { std::lock_guard lock(mutex); ++refusedReads; }
-            refused = true;
-            // Nothing has this name, which is an answer the game knows.
-            name = vm.stringNew(L"-", 1);
-            return;
-        }
-        entry = find(bundle);
-    });
+    if (thread) attempt("reading an asset", [&] { entry = find(bundle); });
     void* result = original(bundle, name, type);
-    if (entry && result && !refused) attempt("noting an asset", [&] { noteRead(entry, name, type, result, how); });
+    if (entry && result) attempt("noting an asset", [&] { noteRead(entry, name, type, result, how); });
     return result;
 }
 }
@@ -361,6 +352,13 @@ void prepareTargets() {
     });
 }
 void refuseCursor(bool refuse) { cursorRefused = refuse; }
+// The game draws its cursor itself, from a prefab in a bundle of its own, init/mouse/pc_mouse_mgr.ab. It does
+// without when the bundle cannot be opened. When only the prefab was refused, the cursor still appeared.
+static bool holdsCursor(void* bundle) {
+    if (engine.name) if (const auto name = engine.name(bundle); name && fs::path(text(name)).stem() == L"pc_mouse_mgr") return true;
+    const auto holds = [&](const std::wstring& asset) { return engine.contains(bundle, vm.stringNew(asset.data(), static_cast<int32_t>(asset.size()))); };
+    return engine.contains && holds(L"dyn/mouse/pc_mouse_mgr.prefab") && !holds(L"-");
+}
 void setPatching(bool live, bool refresh, unsigned long long wait) { liveSwap = live; screenRefresh = refresh; patience = wait; }
 
 void* loadBundle(void* path, uint32_t crc, uint64_t offset) {
@@ -375,6 +373,12 @@ void* loadBundle(void* path, uint32_t crc, uint64_t offset) {
         std::lock_guard lock(mutex);
         if (const auto found = targets.find(choice.source); found != targets.end() && found->second == choice.target) setTarget(choice.source, nullptr);
         choice.target = nullptr;
+    });
+    if (thread && bundle && cursorRefused) attempt("looking for the cursor", [&] {
+        if (!holdsCursor(bundle)) return;
+        engine.unload(std::exchange(bundle, nullptr), true);
+        std::lock_guard lock(mutex);
+        if (!refusedCursors++) journal("the game's cursor was refused: " + utf8(logicalPath(choice.source)));
     });
     if (thread && bundle) attempt("noting a bundle", [&] { remember(bundle, choice); });
     return bundle;
@@ -529,7 +533,7 @@ void describeBundles(Fields& status) {
             .add("waiting", open).add("copied", lastPatch.copied).add("replaced", lastPatch.replaced).add("left", lastPatch.left).add("at", lastPatch.at).object())
         .add("changedBundles", lastPatch.bundles).add("refreshRequired", open > 0 || lastPatch.left > 0 || lastPatch.failed > 0)
         .raw("loads", Fields().add("total", totalLoads).add("redirected", redirectedLoads).add("failed", failedLoads).add("outdated", outdatedLoads).object())
-        .add("updatedOriginals", updatedOriginals).add("refusedCursor", refusedReads).add("hookErrors", hookErrors.load());
+        .add("updatedOriginals", updatedOriginals).add("refusedCursor", refusedCursors).add("hookErrors", hookErrors.load());
     std::string list = "[";
     for (const auto& failure : failures) list += (list.size() > 1 ? "," : "") + Fields().add("bundle", failure.bundle).add("reason", failure.reason).object();
     status.raw("failures", list + "]");
