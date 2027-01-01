@@ -11,6 +11,8 @@ from story_portraits import operator_id
 
 RESOURCE_MANIFEST = '.qaqr-resources.json'
 HOT_UPDATE_LIST = 'hot_update_list.json'
+# What lies in the download folder, under the names the files were stored by.
+STORED_LIST = 'persistent_res_list.json'
 CHARACTER = re.compile(r'char_\d+_[a-z0-9]+', re.I)
 CHARACTER_DIRS = ('chararts', 'skinpack', 'charpack', 'arts/dynchars', 'refs/fx/texture/overseas')
 SHARED_BUNDLES = ('arts/charavatars/avatar_hub.ab', 'arts/charportraits/portraits_hub.ab', 'arts/dynchars/effect.ab')
@@ -58,6 +60,16 @@ def _listing(root_value):
         return str(data['versionId']), names, manifest, revisions
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
+
+
+def listed_md5(roots, logical, file):
+    """The MD5 the game lists for a file of its own, or None without a list."""
+    for root in roots:
+        if Path(file).is_relative_to(root):
+            listing = _listing(str(root))
+            md5 = (listing[3].get(logical.casefold()) or (None, None))[1] if listing else None
+            return md5.lower() if isinstance(md5, str) and md5 else None
+    return None
 
 
 def _older(left, right):
@@ -286,11 +298,43 @@ def _superseded(roots, root, key, listing):
                 and type(size) is int and type(stored[2]) is int and size > 0 and size == stored[2])
 
 
+@lru_cache(maxsize=4)
+def _stored(root_value, stamp):
+    """(name, MD5, size) by logical path from the game's record of its downloads."""
+    found = {}
+    try:
+        for info in json.loads((Path(root_value) / STORED_LIST).read_bytes())['abInfos']:
+            name, md5, size = info.get('name'), info.get('md5'), info.get('abSize')
+            if isinstance(name, str) and name.lower().endswith('.ab') and isinstance(md5, str) and md5:
+                found[logical_path(name).casefold()] = name, md5.lower(), size
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return found
+
+
+def _stored_name(root, key, listing):
+    """The name a listed bundle really has on disk. Files downloaded before names carried a content tag
+    keep their old one as long as their content is the listed one: all voices, and some others."""
+    wanted = listing[3].get(key)
+    if not wanted or not isinstance(wanted[1], str):
+        return None
+    try:
+        information = os.stat(root / STORED_LIST)
+    except OSError:
+        return None
+    name, md5, size = _stored(str(root), (information.st_mtime_ns, information.st_size)).get(key, (None, None, None))
+    return name if name and md5 == wanted[1].lower() and (wanted[2] is None or size is None or size == wanted[2]) else None
+
+
 def _listed(root, relative, roots):
     """A file counts when its root lists it, or when the root has no list."""
     listing = _listing(str(root))
     key = logical_path(relative).casefold()
-    return listing is None or (listing[1].get(key) == relative.casefold() and not _superseded(roots, root, key, listing))
+    if listing is None:
+        return True
+    if key not in listing[1] or _superseded(roots, root, key, listing):
+        return False
+    return listing[1][key] == relative.casefold() or (_stored_name(root, key, listing) or '').casefold() == relative.casefold()
 
 
 def _current_file(root, logical, roots):
@@ -303,16 +347,21 @@ def _current_file(root, logical, roots):
         if not name or _superseded(roots, root, logical.casefold(), listing):
             return None
         file = checked_file(root, name)
+        if not file.is_file():
+            name = _stored_name(root, logical.casefold(), listing)
+            file = checked_file(root, name) if name else file
     return file if file.is_file() else None
 
 
+# What no relative path has: a drive or stream, a control character, an empty part, or one that ends
+# in a dot or blank, which Windows drops ('.' and '..' among them).
+NOT_RELATIVE = re.compile(r'[\x00-\x1f\\:]|(?:^|[/ .])(?:/|$)')
+
+
 def relative_path(value):
-    if not isinstance(value, str) or not value or '\\' in value or ':' in value or any(ord(c) < 32 for c in value):
+    if not isinstance(value, str) or NOT_RELATIVE.search(value):
         raise ValueError('Invalid resource-relative path')
-    parts = value.split('/')
-    if any(part in ('', '.', '..') or part.endswith((' ', '.')) for part in parts):
-        raise ValueError('Invalid resource-relative path')
-    return PurePosixPath(value).as_posix()
+    return value
 
 
 def _linked(path):
@@ -395,6 +444,7 @@ def _character_bundles(root_value):
 def clear_game_cache():
     """The same install path can contain a different hot update after a game patch."""
     _listing.cache_clear()
+    _stored.cache_clear()
     _manifest.cache_clear()
     _bundle_index.cache_clear()
     _character_bundles.cache_clear()
@@ -540,6 +590,10 @@ def read_bindings(root, *, max_manifests=1000, known=(), manifests=None, managed
             elif file in bindings or (file not in known and not checked_file(parent, item['file']).is_file()):
                 raise ValueError('Missing or duplicate resource binding')
             binding = bindings[file] = {'bundle': bundle, 'target': target}
+            if item.get('pathId') is not None:
+                if not re.fullmatch(r'-?\d{1,19}', str(item['pathId'])) or not all(isinstance(item.get(key, ''), str) for key in ('type', 'name')):
+                    raise ValueError('Invalid resource binding')
+                binding.update({key: item[key] for key in ('pathId', 'type', 'name') if item.get(key) is not None})
             paths = assets.get(bundle.casefold())
             if isinstance(paths, list) and 0 < len(paths) <= 10000 and all(isinstance(path, str) and path for path in paths):
                 binding['assets'] = paths

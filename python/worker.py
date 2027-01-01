@@ -5,18 +5,19 @@ order: front/back textures frequently have exactly the same m_Name.
 """
 import contextlib
 import hashlib
-import io
 import json
 import lzma
 import os
+import platform
 import re
 import sys
+import traceback
 from pathlib import Path
 
-import stock
+import errors
 from lz4ak import decompress_lz4ak
-from texture_pairs import companions, normalized, read_rgba, scaled, stock_effect, use_mask
-from pc_layout import CHARACTER, RESOURCE_MANIFEST, bundle_assets, character_hints, current_bundles, game_roots, logical_path, logical_stem, read_bindings, relative_path
+from texture_pairs import normalized
+from pc_layout import CHARACTER, RESOURCE_MANIFEST, game_roots, logical_stem
 
 MAX_BUNDLE = 512 * 1024 * 1024
 BUNDLE_EXTS = {".ab", ".bundle", ".unity3d"}
@@ -42,6 +43,11 @@ def decompress_unity_lzma(data, size):
 
 def _load_unity():
     global UnityPy, CompressionFlags, Texture2DConverter, CompressionHelper
+    if sys.platform == 'win32' and platform._uname_cache is None:
+        # astc_encoder asks archspec for the processor, which asks for the name of the system. On
+        # Windows that is a WMI query of 0.2 to 0.4 seconds, whose answer nobody uses.
+        version = sys.getwindowsversion()
+        platform._uname_cache = platform.uname_result('Windows', '', str(version.major), f'{version.major}.{version.minor}.{version.build}', 'AMD64')
     import UnityPy
     from UnityPy.enums import CompressionFlags
     from UnityPy.export import Texture2DConverter
@@ -50,8 +56,8 @@ def _load_unity():
     CompressionHelper.DECOMPRESSION_MAP[CompressionFlags.LZMA] = decompress_unity_lzma
 
 
-_SERVING = __name__ == "__main__" and "--serve" in sys.argv
-if not _SERVING:
+# The program itself only passes requests on. Modules that read bundles import this one by name.
+if __name__ != "__main__":
     _load_unity()
 
 
@@ -113,12 +119,42 @@ def _views(env, file, aliases):
                 yield asset, stem, {oid: obj for oid, obj in asset.objects.items() if oid in allowed}
 
 
-def bundle_records(file, return_env=False, aliases=()):
-    """aliases: (stem, casefolded asset paths) of bundles that moved into this one."""
-    if file.stat().st_size > MAX_BUNDLE:
+def object_name(obj):
+    """UnityPy can read the name without unpacking Sprite meshes or binary TextAsset scripts."""
+    peek = getattr(obj, 'peek_name', None)
+    name = peek() if peek is not None else None
+    return name if name is not None else obj.read().m_Name
+
+
+def clip_data(clip):
+    """The bytes an AudioClip plays, as they lie in its bundle: usually an FSB5 bank, in Mods
+    often a plain WAV or Ogg file."""
+    if clip.m_AudioData:
+        return bytes(clip.m_AudioData)
+    resource = clip.m_Resource
+    if not resource or not resource.m_Size:
+        raise ValueError('Audio clip without data')
+    from UnityPy.helpers.ResourceReader import get_resource_data
+    return bytes(get_resource_data(resource.m_Source, clip.object_reader.assets_file, resource.m_Offset, resource.m_Size))
+
+
+def by_id(name, obj, suffix):
+    """A target for an object whose name does not tell it from others: only its path id does."""
+    label = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', name).rstrip('. ') or 'unnamed'
+    return f'{label}__id_{obj.path_id & 0xFFFFFFFFFFFFFFFF:016x}{suffix}'
+
+
+def bundle_records(file, return_env=False, aliases=(), data=None):
+    """What a Mod can replace in a bundle: a record per Texture2D, per skeleton and atlas of a Spine
+    model, and per AudioClip, with the name Mod files use for it (`target`), its path id and type.
+    A path id is the same in the Android and the PC bundle. Objects that share a name get a target
+    made of their path id; only a binding with that id reaches them.
+    aliases: (stem, casefolded asset paths) of bundles that moved into this one.
+    data: the bundle itself, when `file` only names it."""
+    if (len(data) if data is not None else file.stat().st_size) > MAX_BUNDLE:
         raise ValueError("Bundle exceeds 512 MiB")
     # Loading bytes keeps UnityPy dependency resolution within the supplied AB.
-    env = UnityPy.load(file.read_bytes())
+    env = UnityPy.load(file.read_bytes() if data is None else data)
     records = []
     platforms = sorted({int(asset.target_platform) for asset in env.assets})
     skipped = []
@@ -175,7 +211,7 @@ def bundle_records(file, return_env=False, aliases=()):
             pointer = tree.get('skeletonJSON', {})
             skeleton = objects.get(pointer.get('m_PathID')) if pointer.get('m_FileID') == 0 else None
             if skeleton and skeleton.type.name == 'TextAsset':
-                skeleton_names.setdefault(skeleton.read().m_Name.casefold(), set()).add(skeleton.path_id)
+                skeleton_names.setdefault(object_name(skeleton).casefold(), set()).add(skeleton.path_id)
 
         def resolve(pointer):
             if not isinstance(pointer, dict) or pointer.get("m_FileID") != 0:
@@ -184,7 +220,7 @@ def bundle_records(file, return_env=False, aliases=()):
 
         def add(obj, target, kind):
             target = safe_name(target)
-            record = {"target": target, "kind": kind, "object": obj, "source": file.name, "asset": obj.read().m_Name}
+            record = {"target": target, "kind": kind, "object": obj, "source": file.name, "asset": object_name(obj), "pathId": obj.path_id, "type": obj.type.name}
             if kind == 'texture':
                 refs = alpha_refs.get(obj.path_id, set())
                 record['alphaAmbiguous'] = len(refs) > 1 or None in refs
@@ -214,7 +250,7 @@ def bundle_records(file, return_env=False, aliases=()):
                     texture = objects.get(ref.m_PathID) if ref.m_FileID == 0 else None
                     if not texture or texture.type.name != "Texture2D":
                         continue
-                    name = texture.read().m_Name
+                    name = object_name(texture)
                     bare = prefix.removeprefix("illust_")
                     alpha = re.search(r"(\[alpha\]|\[alphe\]|_alpha)$", name, re.I)
                     base_name = name[:alpha.start()] if alpha else name
@@ -229,20 +265,21 @@ def bundle_records(file, return_env=False, aliases=()):
                 continue
             skeleton_id = next((oid for oid, value in trees.items() if value is tree), None)
             single = False
-            base = re.sub(r"\.(skel|json)(?:\.txt)?$", "", skeleton.read().m_Name, flags=re.I)
+            own_name = object_name(skeleton)
+            base = re.sub(r"\.(skel|json)(?:\.txt)?$", "", own_name, flags=re.I)
             directions = set()
             for component in trees.values():
                 if component.get("skeletonDataAsset", {}).get("m_PathID") == skeleton_id:
                     go = resolve(component.get("m_GameObject"))
                     if go and go.type.name == "GameObject":
-                        direction = go.read().m_Name.lower()
+                        direction = object_name(go).lower()
                         if direction in ("front", "back"):
                             directions.add(direction)
             if len(directions) == 1:
                 key = next(iter(directions)) + "_" + base
             elif not directions and base.lower().startswith(("build_", "dyn_illust_", "sp_dyn_illust_", "entry_dyn_illust_", "dyn_portrait_", "dyn_entrance_", "token_", "trap_")):
                 key = base
-                if len(skeleton_names.get(skeleton.read().m_Name.casefold(), set())) > 1:
+                if len(skeleton_names.get(own_name.casefold(), set())) > 1:
                     owners = contexts.get(skeleton.path_id, set())
                     if len(owners) == 1:
                         key = next(iter(owners))
@@ -264,7 +301,7 @@ def bundle_records(file, return_env=False, aliases=()):
             else:
                 skipped.append({"code": "ambiguousSpine", "file": file.name, "asset": base})
                 continue
-            group = [(skeleton, key + (".json" if skeleton.read().m_Name.endswith(".json") else ".skel"), "spine")]
+            group = [(skeleton, key + (".json" if own_name.endswith(".json") else ".skel"), "spine")]
             atlas_refs = tree.get("atlasAssets", [])
             complete = bool(atlas_refs)
             for atlas_index, atlas_ref in enumerate(atlas_refs):
@@ -304,7 +341,7 @@ def bundle_records(file, return_env=False, aliases=()):
         textures_by_name = {}
         for obj in objects.values():
             if obj.type.name == 'Texture2D' and id(obj) not in used:
-                textures_by_name.setdefault(obj.read().m_Name.casefold(), []).append(obj)
+                textures_by_name.setdefault(object_name(obj).casefold(), []).append(obj)
         for same_name in textures_by_name.values():
             signatures = {}
             for obj in same_name:
@@ -313,12 +350,14 @@ def bundle_records(file, return_env=False, aliases=()):
                 signatures.setdefault(signature, []).append(obj)
             for signature, objects_with_signature in signatures.items():
                 if len(objects_with_signature) != 1:
-                    skipped.append({'code': 'ambiguousAsset', 'file': file.name, 'asset': objects_with_signature[0].read().m_Name})
+                    skipped.append({'code': 'ambiguousAsset', 'file': file.name, 'asset': object_name(objects_with_signature[0])})
+                    for obj in objects_with_signature:
+                        add(obj, by_id(naming + '__texture_' + object_name(obj), obj, '.png'), 'texture')
                     continue
                 obj = objects_with_signature[0]
                 # Reference names distinguish same-named effect textures without
                 # depending on object order or version-specific numeric IDs.
-                label = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', obj.read().m_Name).rstrip('. ')
+                label = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', object_name(obj)).rstrip('. ')
                 suffix = '__binding_' + signature if len(same_name) > 1 else ''
                 add(obj, naming + '__texture_' + (label or 'unnamed') + suffix + '.png', 'texture')
                 # A supplementary sheet can be named simply "atlas#0". Only
@@ -330,38 +369,36 @@ def bundle_records(file, return_env=False, aliases=()):
                         records[-1]['appearanceAliases'] = [owner[1].lower()]
                 if id(obj) in earlier_pages:
                     records[-1]['earlierName'] = True
+        # A model without a recognised place in the game still has its skeleton and atlas.
+        recorded = {id(record['object']) for record in records[first_record:]}
+        for tree in trees.values():
+            for field in ('skeletonJSON', 'atlasFile'):
+                script = resolve(tree.get(field))
+                if script and script.type.name == 'TextAsset' and id(script) not in recorded:
+                    recorded.add(id(script))
+                    name = object_name(script)
+                    suffix = '.atlas' if field == 'atlasFile' else '.json' if name.endswith('.json') else '.skel'
+                    add(script, by_id(re.sub(r'\.(?:skel|json|atlas)(?:\.txt)?$', '', name, flags=re.I), script, suffix), 'spine')
+        for obj in objects.values():
+            if obj.type.name == 'AudioClip':
+                add(obj, re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', object_name(obj)).rstrip('. ') + '.wav', 'audio')
     unique = {}
-    ambiguous = set()
+    shared = {}
     for record in records:
         key = normalized(record["target"])
         if key in unique and unique[key]["object"] is not record["object"]:
-            ambiguous.add(key)
+            shared.setdefault(key, [unique[key]]).append(record)
         else:
             unique[key] = record
-    for key in ambiguous:
-        skipped.append({"code": "ambiguousAsset", "file": file.name, "asset": unique[key]["target"]})
-        del unique[key]
+    for key, same in shared.items():
+        skipped.append({"code": "ambiguousAsset", "file": file.name, "asset": unique.pop(key)["target"]})
+        for record in same:
+            stem, suffix = os.path.splitext(record['target'])
+            target = by_id(stem, record['object'], suffix)
+            if '__id_' not in stem and not record.get('earlierName'):
+                unique.setdefault(normalized(target), dict(record, target=target))
     result = (list(unique.values()), skipped, platforms)
     return (*result, env) if return_env else result
-
-
-def current_records(roots, ids, requested=()):
-    found = []
-    warnings = []
-    digest = hashlib.sha256()
-    for relative, file in current_bundles(roots, ids, requested):
-        try:
-            digest.update(relative.encode('utf-8'))
-            digest.update(str(roots.index(next(root for root in roots if file.is_relative_to(root)))).encode())
-            with file.open('rb') as stream:
-                digest.update(hashlib.file_digest(stream, 'sha256').digest())
-            records, _, _ = bundle_records(file)
-            for record in records:
-                record['bundle'] = relative
-            found.extend(records)
-        except Exception as error:
-            warnings.append({'code': 'baselineUnreadable', 'file': relative, 'detail': str(error)[:240]})
-    return found, warnings, digest.hexdigest()
 
 
 def astc_file_header(raw, width, height):
@@ -418,400 +455,127 @@ def texture_image(record, merge_alpha=False):
     return image
 
 
-def export_selected(request, plans, payloads, requires_selection=False, *, source_bindings=None):
-    """Write an explicitly selected, already analyzed immutable payload set."""
-    root = Path(request['source']).resolve(strict=True)
-    output = Path(request['output']).resolve()
-    if output.exists() or output.is_relative_to(root) or root.is_relative_to(output):
-        raise ValueError('Output must be a new, separate directory')
-    if request.get('gamePath') and output.is_relative_to(Path(request['gamePath']).resolve().parent):
-        raise ValueError('Game directory is read-only')
-    selection = request.get('selectedIds')
-    if requires_selection and selection is None:
-        raise ValueError('Select the resources to include from this bundle')
-    if selection is not None and (not isinstance(selection, list) or any(not isinstance(value, str) for value in selection)):
-        raise ValueError('Invalid resource selection')
-    selected_ids = set(selection) if selection is not None else {plan['id'] for plan in plans}
-    if not selected_ids or not selected_ids.issubset({plan['id'] for plan in plans}):
-        raise ValueError('Resource selection is empty or no longer matches the analysis')
-    output.mkdir(parents=True)
-    for relative, data, plan_id in payloads.values():
-        if plan_id not in selected_ids:
-            continue
-        target = output / relative
-        if not target.resolve().is_relative_to(output):
-            raise ValueError("Invalid output path")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
-    scoped = []
-    inherited = {}
-    for plan in plans:
-        if plan['id'] not in selected_ids or not plan['bundle']:
-            continue
-        item = {'file': plan['target'], 'bundle': plan['bundle'], 'target': plan['resource']}
-        if plan.get('appearanceAliases'):
-            item['appearanceAliases'] = plan['appearanceAliases']
-        if source_bindings:
-            original = source_bindings.get(root / plan['source'], {})
-            if not item.get('appearanceAliases') and original.get('appearanceAliases'):
-                item['appearanceAliases'] = original['appearanceAliases']
-            if original.get('assets') and original['bundle'].casefold() == plan['bundle'].casefold():
-                inherited[plan['bundle']] = original['assets']
-        scoped.append(item)
-    if scoped:
-        manifest = {'schemaVersion': 1, 'resources': scoped}
-        # The game assets each bundle holds now find it again if an update moves them.
-        known = bundle_assets(game_roots(request['gamePath'])) if request.get('gamePath') else None
-        assets = {known[item['bundle'].casefold()][0]: known[item['bundle'].casefold()][1] for item in scoped if known and item['bundle'].casefold() in known}
-        for bundle, paths in inherited.items():
-            if not known or bundle.casefold() not in known:
-                assets[bundle] = paths
-        if assets:
-            manifest['bundleAssets'] = dict(sorted(assets.items()))
-        (output / RESOURCE_MANIFEST).write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
-    return selected_ids
+def failure(error):
+    """What a caller is told of an error."""
+    return errors.answer(error)
 
 
-def run(request, *, payload_sink=None):
-    if request.get("action") == "operator-parts":
+def progress(phase, done, total):
+    """One line per step on stderr: the caller only stops work that falls silent."""
+    try:
+        sys.stderr.write(f'QAQR-PROGRESS\t{phase}\t{done}\t{total}\n')
+        sys.stderr.flush()
+    except (AttributeError, OSError, ValueError):
+        pass
+
+
+def action_of(name):
+    """The function of a request. Each imports what it needs: a comparison of files on disk need
+    not wait for the bundle reader."""
+    if name is None:
+        import convert
+        return convert.analyse
+    if name == 'convert':
+        import convert
+        return convert.convert
+    if name == 'export':
+        import export
+        return export.export
+    if name == 'check-skeletons':
+        import skeleton_check
+        return skeleton_check.run
+    if name == 'model-settings':
+        import model_settings
+        return model_settings.run
+    if name == 'texture-rows':
+        import texture_rows
+        return texture_rows.run
+    if name == 'operator-parts':
         from pc_layout import operator_parts
-        return {'success': True, 'operators': operator_parts(request['gamePath'])}
-    if request.get("action") == "review-import":
+        return lambda request: {'success': True, 'operators': operator_parts(request['gamePath'])}
+    if name == 'review-import':
         import import_review
-        return import_review.run(request)
-    if request.get("action") == "group-previews":
+        return import_review.run
+    if name == 'group-previews':
         import preview_groups
-        return preview_groups.group(request)
-    if request.get("action") == "compare-parts":
+        return preview_groups.group
+    if name == 'compare-parts':
         import compare_parts
-        return compare_parts.run(request)
-    if request.get("action") == "story-image-titles":
-        from gamedata import resource_names
-        from story_index import story_index
-        roots = game_roots(request.get("gamePath"))
-        return {"success": True, **story_index(roots), "names": resource_names(roots)}
-    if request.get("action") == "build-bundles":
+        return compare_parts.run
+    if name == 'story-image-titles':
+        return story_titles
+    if name == 'build-bundles':
         from bundle_builder import build_bundles
-        return build_bundles(request)
-    if request.get("action") in ("preview-index", "preview-extract"):
+        return build_bundles
+    if name == 'prepare':
+        from bundle_builder import prepare
+        return prepare
+    if name == 'enhance':
+        import enhance
+        return enhance.run
+    if name in ('preview-index', 'preview-extract'):
         import preview
-        return preview.index(request) if request["action"] == "preview-index" else preview.extract(request)
-    root = Path(request["source"]).resolve(strict=True)
-    roots = game_roots(request.get("gamePath"))
-    output = Path(request["output"]).resolve() if request.get("output") else None
-    if output:
-        if output.exists() or output.is_relative_to(root) or root.is_relative_to(output):
-            raise ValueError("Output must be a new, separate directory")
-        if request.get("gamePath") and output.is_relative_to(Path(request["gamePath"]).resolve().parent):
-            raise ValueError("Game directory is read-only")
-    manifests = []
-    inputs = source_files(root, manifests=manifests)
-    managed = request if 'bindings' in request else None
-    bindings = read_bindings(root, known=set(inputs), manifests=manifests, managed=managed, include_aliases=True)
-    bundles = [file for file in inputs if file.suffix.lower() in BUNDLE_EXTS]
-    ids = {match.lower() for file in inputs for match in CHARACTER.findall(file.name)}
-    ids.update(character_hints(request))
-    ids.update(match.lower() for binding in bindings.values() for match in CHARACTER.findall(binding['bundle']))
-    if (len(ids) > 40 and request.get('baselineBundles') is None) or len(bundles) > 100:
-        raise ValueError("Process one character Mod at a time")
-    requested = [file.relative_to(root).as_posix() for file in inputs] + [item['bundle'] for item in bindings.values()]
-    exact_bundles = request.get('baselineBundles')
-    if exact_bundles is not None:
-        if not isinstance(exact_bundles, list) or not exact_bundles or len(exact_bundles) > 100 or any(not isinstance(value, str) or not value.lower().endswith('.ab') for value in exact_bundles):
-            raise ValueError('Invalid current PC bundle selection')
-        exact_bundles = [relative_path(value) for value in exact_bundles]
-    baseline, warnings, baseline_fingerprint = current_records(roots, set() if exact_bundles else ids, exact_bundles or requested)
-    reference = {}
-    for record in baseline:
-        reference.setdefault(normalized(record['target']), []).append(record)
-    candidates = []
-    platforms = set()
-    if bundles:
-        warning_at = len(warnings)
-        bundle_warnings = []
-        warnings.append({"code": "resourceOnly"})
-        for file in inputs:
-            if file.suffix.lower() not in BUNDLE_EXTS:
-                warnings.append({"code": "bundleCompanion", "file": file.relative_to(root).as_posix()})
-    else:
-        for file in inputs:
-            if file.suffix.lower() not in (".png", ".atlas", ".skel", ".json", ".wav", ".txt", ".ini"):
-                warnings.append({"code": "unsupportedFile", "file": file.relative_to(root).as_posix()})
-                continue
-            binding = bindings.get(file, {})
-            candidates.append({'target': binding.get('target', file.name), 'bundle': binding.get('bundle'), 'kind': 'loose', 'file': file, 'source': file.relative_to(root).as_posix(), 'asset': file.name})
-    plans = []
-    payloads = {}
-    def candidate_choices(item):
-        choices = reference.get(normalized(item['target']), [])
-        if item.get('bundle'):
-            choices = [choice for choice in choices if choice['bundle'].casefold() == item['bundle'].casefold()]
-        elif len(choices) > 1 and item['kind'] != 'loose':
-            # A preserved skinpack/chararts path can disambiguate an imported AB.
-            scoped = [choice for choice in choices if logical_path(item['source']).casefold().endswith(choice['bundle'].casefold())]
-            if len(scoped) == 1:
-                choices = scoped
-        return choices
-
-    # Diagnose the same companions as a launch. When exporting a loose Mod
-    # for a game that no longer has the mask, write a single RGBA resource.
-    consumed = set()
-    if not bundles and baseline:
-        loose = {item['file']: item for item in candidates}
-        pairs = companions([dict(item, key=normalized(item['target'])) for item in candidates])
-        for colour, (mask, inferred) in pairs.items():
-            choices = candidate_choices(loose[colour])
-            if len(choices) != 1 or candidate_choices(loose[mask]) or choices[0].get('alphaAmbiguous'):
-                continue
-            alpha = choices[0].get('alphaObject')
-            if alpha is None:
-                loose[colour]['mergeMask'] = (mask, inferred)
-                consumed.add(mask)
-            else:
-                linked = [r for r in baseline if r['object'] is alpha]
-                if len(linked) == 1:
-                    loose[mask]['linked'] = linked
-        for item in candidates:
-            bundle = (item.get('bundle') or '').lower()
-            if (bundle and not candidate_choices(item)
-                    and stock_effect(bundle, normalized(item['target']), lambda: hashlib.sha256(item['file'].read_bytes()).hexdigest())
-                    and any(other.get('bundle') == item['bundle'] and normalized(other['target']) == Path(bundle).stem + '__texture_bg.png'
-                            and len(candidate_choices(other)) == 1 for other in candidates)):
-                consumed.add(item['file'])
-    def inputs_in_order():
-        if not bundles:
-            yield from resources(candidates)
-        for bundle in bundles:
-            records, skipped, targets = bundle_records(bundle)
-            bundle_warnings.extend(skipped)
-            platforms.update(targets)
-            source = bundle.relative_to(root).as_posix()
-            # A conversion writes a page once, under its model's name.
-            yield from resources([dict(record, source=source) for record in records if not record.get('earlierName')])
-            del records
-
-    def resources(group):
-        # Readers retain their Unity environment. Only siblings of one
-        # input can share a mask, so process one group at a time.
-        merged = set()
-        for candidate in group:
-            if not candidate.get('alphaObject'):
-                continue
-            choices = candidate_choices(candidate)
-            if len(choices) == 1 and not choices[0].get('alphaObject'):
-                if choices[0].get('alphaAmbiguous'):
-                    raise ValueError('Current PC texture has ambiguous alpha references')
-                merged.add(id(candidate['alphaObject']))
-        for item in group:
-            yield item, merged
-
-    selection = request.get('selectedIds')
-    keep = set(selection) if isinstance(selection, list) and all(isinstance(i, str) for i in selection) else None
-    fingerprints = {}
-    signatures = {}
-    for item, merged_alphas in inputs_in_order():
-        if item.get('file') in consumed:
-            continue
-        choices = item.get('linked') or candidate_choices(item)
-        matched = len(choices) == 1
-        current = choices[0] if matched else None
-        if not current and item.get('object') and id(item['object']) in merged_alphas:
-            warnings.append({'code': 'alphaMerged', 'file': item['source'], 'asset': item['asset']})
-            continue
-        merge_alpha = bool(current and item.get('alphaObject') and not current.get('alphaObject'))
-        name = current['target'] if current else item['target']
-        # Only an exact, unique current resource identity may repair old naming.
-        if len(choices) > 1:
-            warnings.append({"code": "ambiguousAsset", "file": item["source"], "asset": name})
-            continue
-        bundle = current['bundle'] if current else item.get('bundle')
-        relative = ('resources/' + hashlib.sha256(bundle.lower().encode()).hexdigest()[:16] + '/' if bundle else '') + safe_name(name)
-        comparison = 'unknown'
-        generated = None
-        if item["kind"] == "loose":
-            if item.get('mergeMask'):
-                mask, inferred = item['mergeMask']
-                generated = read_rgba(item['file'])
-                if use_mask(generated, inferred):
-                    generated.putalpha(scaled(read_rgba(mask).getchannel('R'), generated.size))
-                warnings.append({'code': 'alphaMerged', 'file': mask.name, 'asset': name})
-            else:
-                data = item["file"].read_bytes()
-            if not item.get('mergeMask') and item["file"].suffix.lower() == ".png":
-                from PIL import Image
-                with Image.open(io.BytesIO(data)) as image:
-                    image.verify()
-        elif item["kind"] == "texture":
-            generated = texture_image(item, merge_alpha)
-            if item.get('alphaResampling'):
-                warnings.append({'code': 'alphaResampled', 'file': item['source'], 'asset': item['asset'], **item['alphaResampling']})
-            if generated.width * generated.height > 64 * 1024 * 1024:
-                raise ValueError("Texture is too large")
-        else:
-            script = item["object"].read().m_Script
-            data = script.encode("utf-8", "surrogateescape") if isinstance(script, str) else bytes(script)
-        if generated is not None:
-            with io.BytesIO() as stream:
-                generated.save(stream, format='PNG')
-                data = stream.getvalue()
-        if current:
-            baseline_object = current['object'].read()
-            if current['kind'] == 'texture':
-                from PIL import Image
-                # Newly encoded PNGs are lossless. Hash the existing pixels
-                # and release them before decoding the original counterpart.
-                with (generated if generated is not None else Image.open(io.BytesIO(data))) as image:
-                    if image.width * image.height > 64 * 1024 * 1024:
-                        raise ValueError('Texture is too large')
-                    baseline_size = (baseline_object.m_Width, baseline_object.m_Height)
-                    if image.size != baseline_size:
-                        warnings.append({'code': 'dimensionsChanged', 'file': name, 'asset': f'{image.width}×{image.height} → {baseline_size[0]}×{baseline_size[1]}'})
-                    signature = stock.pixels(image)
-                    same_size = image.size == baseline_size
-                del image, generated
-                comparison = 'identical' if same_size and signature == stock.pixels(baseline_object.image) else 'different'
-            else:
-                original = baseline_object.m_Script
-                original = original.encode('utf-8', 'surrogateescape') if isinstance(original, str) else bytes(original)
-                comparison = 'identical' if original == data else 'different'
-                signature = hashlib.sha256(data).hexdigest()
-            if comparison != 'identical' and stock.matches(logical_path(bundle), name, signature):
-                signatures[relative.casefold()] = True
-            del baseline_object
-        key = relative.casefold()
-        fingerprint = len(data), hashlib.sha256(data).hexdigest()
-        if key in fingerprints:
-            if fingerprints[key] != fingerprint:
-                raise ValueError("Conflicting output resource: " + relative)
-            del data
-            continue
-        plan_id = hashlib.sha256(key.encode('utf-8')).hexdigest()[:24]
-        fingerprints[key] = fingerprint
-        if payload_sink is not None or (output and (keep is None or plan_id in keep)):
-            payloads[key] = (relative, data, plan_id)
-        del data
-        plans.append({'id': plan_id, 'source': item['source'], 'asset': item['asset'], 'target': relative, 'resource': name, 'bundle': bundle, 'matched': matched, 'changed': name != item['target'], 'comparison': comparison, 'bytes': fingerprint[0], 'sha256': fingerprint[1], 'extraTexture': '__texture_' in name, **({'alphaMergedFrom': item['alphaObject'].read().m_Name} if merge_alpha else {}), **({'alphaResampling': item['alphaResampling']} if item.get('alphaResampling') else {})})
-        if current and current.get('appearanceAliases'):
-            plans[-1]['appearanceAliases'] = current['appearanceAliases']
-        item = generated = None
-    if bundles:
-        warnings[warning_at:warning_at] = bundle_warnings
-    stock.classify(plans, signatures)
-    if not plans:
-        raise ValueError("No supported resource bindings found")
-    if not roots:
-        warnings.append({"code": "noBaseline"})
-    elif any(not plan["matched"] and CHARACTER.search(plan["target"]) for plan in plans):
-        warnings.append({"code": "unmatched"})
-    if payload_sink is not None:
-        payload_sink.update(payloads)
-    selected_ids = export_selected(request, plans, payloads, bool(bundles), source_bindings=bindings if not bundles else None) if output else set()
-    return {'success': True, **({'managedBindingsVersion': 1} if managed is not None else {}), 'kind': 'bundle' if bundles else 'm4a', 'platforms': sorted(platforms), 'plans': plans, 'warnings': warnings, 'matched': sum(p['matched'] for p in plans), 'renamed': sum(p['changed'] for p in plans), 'written': len(selected_ids), 'baselineCount': len(baseline), 'baselineFingerprint': baseline_fingerprint}
+        return preview.index if name == 'preview-index' else preview.extract
+    if name == 'self-check':
+        return self_check
+    raise ValueError(f'Unknown action: {name}')
 
 
-def reset_game_caches(listings):
-    """A resident worker may outlive a game update or a change of game directory."""
-    import gamedata
-    import pc_layout
-    import preview
-    for contents in listings.values():
-        contents.makers.clear()
-    listings.clear()
-    pc_layout.clear_game_cache()
-    gamedata.clear_game_cache()
-    preview.theme_art.cache_clear()
+def story_titles(request):
+    from gamedata import resource_names
+    from story_index import story_index
+    roots = game_roots(request.get('gamePath'))
+    return {'success': True, **story_index(roots), 'names': resource_names(roots)}
+
+
+def self_check(request):
+    """Which compiled parts this build has. The build script asks after making it."""
+    import native
+    from UnityPy.helpers.TypeTreeHelper import read_typetree_boost
+    return {'success': True, 'typetree': read_typetree_boost is not None,
+            'kernels': all(hasattr(native.library(), name) for name in ('normalize_lz4ak', 'encode_png', 'ogg_page_crc', 'count_page_alpha', 'bc7_encode'))}
+
+
+def run(request):
+    return action_of(request.get('action'))(request)
+
+
+def answered(error):
+    """The answer to a request that failed. The whole trace goes to stderr."""
+    try:
+        traceback.print_exception(error, file=sys.stderr)
+    except (AttributeError, OSError, ValueError):
+        pass
+    return failure(error)
 
 
 def serve():
-    """Previews ask many small questions in a row; importing UnityPy alone takes most of a second.
-    With --serve the worker answers one JSON line per request on stdin, in order, until stdin closes.
-    A request may carry the manager's cacheKey of its source: the listing of that source is kept for
-    the next requests (the few most recent), so writing an item does not read the source again."""
-    # Only the game manifest is needed to list operator parts. Let that request
-    # run while UnityPy prepares its generated classes for the first actual AB.
-    if _SERVING:
-        from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            _serve(pool.submit(_load_unity))
-    else:
-        _serve(None)
+    from serve import Resident
+    if __name__ != "__main__":
+        Resident(run).lines(sys.stdin.buffer, sys.stdout.buffer, answered)
+        return
+    # The first request can arrive while UnityPy is still being imported.
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        Resident(run, pool.submit(_load_unity)).lines(sys.stdin.buffer, sys.stdout.buffer, answered)
 
 
-def _serve(loading):
-    import preview
-    listings = {}
-    game = None
-    for line in sys.stdin.buffer:
-        if not line.strip():
-            continue
-        message = {}
-        try:
-            message = json.loads(line.decode("utf-8"))
-            request = message["request"]
-            if request.get("action") not in ("preview-index", "preview-extract", "preview-warm", "review-import", "operator-parts"):
-                raise ValueError("Only previews are served")
-            with contextlib.redirect_stdout(sys.stderr):
-                catalogue = request["action"] == "operator-parts"
-                warm_originals = request["action"] == "preview-warm" and request.get("originals")
-                if loading is not None and not (catalogue or warm_originals):
-                    loading.result()
-                    loading = None
-                if "gameVersion" in request:
-                    current = (request.get("gamePath"), request["gameVersion"])
-                    if game is not None and current != game:
-                        reset_game_caches(listings)
-                    game = current
-                if request["action"] in ("review-import", "operator-parts"):
-                    result = run(request)
-                elif request["action"] == "preview-warm":
-                    # Requests share one worker. Only warm the file listings here:
-                    # unpacking the game's full asset index and profession table
-                    # blocks the first click even for Mods that never need them.
-                    game_roots(request.get("gamePath"))
-                    result = {"success": True}
-                else:
-                    # Disk results survive a Mod toggle. The readers in Contents
-                    # capture absolute file paths, so they cannot follow a rename.
-                    stamp = request.get("cacheKey")
-                    # HD changes only how an item is written. Both directories
-                    # can use the same parsed source in this serial worker.
-                    if stamp and request.get("enhance") is False:
-                        stamp = stamp.removesuffix("-raw")
-                    key = (stamp, request.get("source")) if stamp else None
-                    contents = listings.pop(key, None) if key else None
-                    if contents is None:
-                        if key and len(listings) >= 3:
-                            # The maker closures refer back to their Contents.
-                            # Break that cycle before parsing the next bundle.
-                            listings.pop(next(iter(listings))).makers.clear()
-                        contents = preview.Contents(request)
-                    contents.enhance = request.get("enhance") is not False
-                    if key:
-                        listings[key] = contents
-                    result = preview.index(request, contents) if request["action"] == "preview-index" else preview.extract(request, contents)
-        except Exception as error:
-            result = {"success": False, "error": str(error)[:1000]}
-        sys.stdout.buffer.write(json.dumps({"id": message.get("id"), "result": result}, ensure_ascii=False).encode("utf-8") + b"\n")
-        sys.stdout.buffer.flush()
+def once():
+    # Scoped operations may carry several complete binding documents.
+    limit = 32 * 1024 * 1024
+    try:
+        raw = sys.stdin.buffer.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError("Worker request exceeds 32 MiB")
+        with contextlib.redirect_stdout(sys.stderr):
+            result = run(json.loads(raw.decode("utf-8")))
+    except Exception as error:
+        result = answered(error)
+    sys.stdout.buffer.write(json.dumps(result, ensure_ascii=False).encode("utf-8"))
 
 
 if __name__ == "__main__":
     # A large build makes bundles in processes of its own: they start as this program does.
     import multiprocessing
     multiprocessing.freeze_support()
-if _SERVING:
-    serve()
-elif __name__ == "__main__":
-    try:
-        # Scoped operations may carry several complete binding documents.
-        limit = 32 * 1024 * 1024
-        raw = sys.stdin.buffer.read(limit + 1)
-        if len(raw) > limit:
-            raise ValueError("Worker request exceeds 32 MiB")
-        request = json.loads(raw.decode("utf-8"))
-        del raw
-        with contextlib.redirect_stdout(sys.stderr):
-            result = run(request)
-    except Exception as error:
-        result = {"success": False, "error": str(error)[:1000]}
-    sys.stdout.buffer.write(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+    serve() if "--serve" in sys.argv else once()

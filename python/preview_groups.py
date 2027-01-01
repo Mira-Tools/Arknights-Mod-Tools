@@ -4,6 +4,7 @@ from functools import cache
 from pathlib import Path
 from PIL import Image, ImageChops as C
 from pc_layout import checked_file
+from pictures import MAX_PIXELS
 from texture_pairs import normalized, companions, read_rgba, scaled, use_mask
 
 
@@ -50,7 +51,7 @@ def _sources(version, kind):
 def _page(info):
     path, pair = info
     image = read_rgba(path)
-    if image.width*image.height > 32_000_000:
+    if image.width*image.height > MAX_PIXELS:
         raise ValueError('Oversized preview')
     if pair and use_mask(image, pair[1]):
         image.putalpha(scaled(read_rgba(pair[0]).getchannel('R'), image.size))

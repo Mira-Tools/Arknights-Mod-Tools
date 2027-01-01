@@ -10,11 +10,14 @@ vorbis_setups.bin is the setup header table of python-fsb5 (fsb5/vorbis_headers.
 MIT, licenses/python-fsb5-LICENSE.txt) in a compact form: gzip of
   b'VSH1', count (uint32 LE), then count times: CRC32 (uint32 LE), length (uint32 LE), header bytes.
 """
+import ctypes
 import gzip
 import struct
 import sys
 from functools import lru_cache
 from pathlib import Path
+
+import native
 
 VORBIS = 15
 FREQUENCIES = (0, 8000, 11000, 11025, 16000, 22050, 24000, 32000, 44100, 48000)
@@ -183,6 +186,10 @@ def long_modes(setup, channels):
 
 
 def ogg_crc(data):
+    # Two minutes of music are 5 MB: 0.6 s in this loop, nothing in the compiled one.
+    checksum = native.function('ogg_page_crc', ctypes.c_uint32, ctypes.c_char_p, ctypes.c_size_t)
+    if checksum is not None:
+        return checksum(bytes(data), len(data))
     crc = 0
     for byte in data:
         crc = ((crc << 8) & 0xFFFFFFFF) ^ OGG_TABLE[((crc >> 24) ^ byte) & 0xFF]
@@ -267,6 +274,20 @@ def vorbis_ogg(sound, setup):
     return writer.bytes()
 
 
+# FMOD's codec number: bits of a sample, and the format number of a WAV file.
+PCM = {2: (16, 1), 3: (24, 1), 4: (32, 1), 5: (32, 3)}
+
+
+def wav(sound):
+    bits, form = PCM[sound.codec]
+    data = sound.data
+    if sound.samples:
+        data = data[:sound.samples * sound.channels * bits // 8]
+    frame = sound.channels * bits // 8
+    head = struct.pack('<4sI4s4sIHHIIHH4sI', b'RIFF', 36 + len(data), b'WAVE', b'fmt ', 16, form, sound.channels, sound.frequency, sound.frequency * frame, frame, bits, b'data', len(data))
+    return head + data
+
+
 def decode(data):
     """(file suffix, bytes) a browser plays, or (None, reason) for a sound left as it is."""
     sound = read_bank(data)
@@ -275,4 +296,8 @@ def decode(data):
         if setup is None:
             return None, 'vorbisSetup'
         return '.ogg', vorbis_ogg(sound, setup)
+    if sound.codec in PCM:
+        return '.wav', wav(sound)
+    if sound.codec == 11 and sound.data[:1] == b'\xff' and sound.channels <= 2:
+        return '.mp3', sound.data
     return None, 'codec'

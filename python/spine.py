@@ -10,6 +10,8 @@ import math
 import re
 import struct
 
+from errors import Reason
+
 TRANSFORM_MODES = ('normal', 'onlyTranslation', 'noRotationOrReflection', 'noScale', 'noScaleOrReflection')
 BLEND_MODES = ('normal', 'additive', 'multiply', 'screen')
 POSITION_MODES = ('fixed', 'percent')
@@ -133,6 +135,11 @@ def _index(items, value, what):
     return items[value]
 
 
+def _unsupported(version, message):
+    """A version this reader does not know, or something that is no version at all."""
+    return Reason('skeletonVersion', message) if re.fullmatch(r'\d+(?:\.\d+)+(?:-\w+)?', version) else ValueError(message)
+
+
 def read_skeleton(data):
     """A binary Spine 3.8 skeleton as Spine JSON data."""
     if len(data) > MAX_SKELETON:
@@ -141,7 +148,7 @@ def read_skeleton(data):
     hash_value = r.string()
     version = r.string() or ''
     if not GAME_LAYOUT.fullmatch(version):
-        raise ValueError(f'Unsupported Spine version {version or "?"}')
+        raise _unsupported(version, f'Unsupported Spine version {version[:40] or "?"}')
     skeleton = {'hash': hash_value, 'spine': version, 'x': r.float(), 'y': r.float(), 'width': r.float(), 'height': r.float()}
     nonessential = r.boolean()
     if nonessential:
@@ -582,10 +589,12 @@ def read_json_skeleton(data):
         raise ValueError('Spine skeleton is too large')
     value = json.loads(bytes(data).decode('utf-8-sig'))
     version = str(value.get('skeleton', {}).get('spine', '')) if isinstance(value, dict) else ''
-    if not GAME_LAYOUT.fullmatch(version) or not isinstance(value.get('bones'), list):
-        raise ValueError(f'Unsupported Spine version {version or "?"}')
+    if not GAME_LAYOUT.fullmatch(version):
+        raise _unsupported(version, f'Unsupported Spine version {version[:40] or "?"}')
+    if not isinstance(value.get('bones'), list):
+        raise ValueError('Spine skeleton without bones')
     if version.startswith('4.') and not _game_timelines(value):
-        raise ValueError(f'Unsupported Spine timeline layout {version}')
+        raise Reason('skeletonVersion', f'Unsupported Spine timeline layout {version}')
     return value
 
 
@@ -612,8 +621,17 @@ def is_binary_skeleton(data):
     return bool(header and not header[1] and (header[0].startswith('3.') or GAME_LAYOUT.fullmatch(header[0])))
 
 
+def check(data):
+    """Reads a skeleton to the end. One of a version only the game knows is taken as it is."""
+    header = _header(data)
+    if header and GAME_LAYOUT.fullmatch(header[0]):
+        (read_json_skeleton if header[1] else read_skeleton)(data)
+
+
 def for_game(data, original):
-    """Match this TextAsset's pristine version only after validating the incoming layout."""
+    """The script in the form and version of this TextAsset's own, after validating its layout.
+    The game chooses its reader by the asset's name, not by what the asset holds: JSON in a binary
+    asset, or the reverse, shows no model at all."""
     target = _header(original)
     if not target:
         return data
@@ -621,15 +639,19 @@ def for_game(data, original):
     if not source:
         raise ValueError(f'Incompatible Spine format for game version {target[0]}')
     version, is_json, start, end = source
-    if version == target[0]:
+    if version == target[0] and is_json == target[1]:
         return data
     if not GAME_LAYOUT.fullmatch(target[0]):
-        raise ValueError(f'Unsupported Spine conversion {version} -> {target[0]}')
-    (read_json_skeleton if is_json else read_skeleton)(data)
+        raise Reason('skeletonVersion', f'Unsupported Spine conversion {version} -> {target[0]}')
+    model = (read_json_skeleton if is_json else read_skeleton)(data)
     if target[0].startswith('4.'):
         (read_json_skeleton if target[1] else read_skeleton)(original)
-    # A .skel may contain JSON even when its counterpart is binary. Only the
-    # version comes from the game. Its encoding belongs to the incoming script.
+    if is_json and not target[1]:
+        from spine_binary import write_skeleton
+        return write_skeleton(model, target[0])
+    if target[1] and not is_json:
+        model['skeleton']['spine'] = target[0]
+        return json.dumps(model, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
     tag = target[0].encode('ascii')
     if not is_json:
         if len(tag) >= 127:

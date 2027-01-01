@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'python'))
 import pc_layout
+import serve
 import worker
 
 
@@ -23,7 +24,7 @@ class PreviewWorkerTest(unittest.TestCase):
         stdin = io.TextIOWrapper(io.BytesIO(('\n'.join(messages) + '\n').encode()))
         stdout = io.TextIOWrapper(io.BytesIO())
         with patch.object(sys, 'stdin', stdin), patch.object(sys, 'stdout', stdout), \
-             patch.object(worker, 'reset_game_caches', wraps=worker.reset_game_caches) as reset, \
+             patch.object(serve, 'reset_game_caches', wraps=serve.reset_game_caches) as reset, \
              patch.object(pc_layout, 'operator_parts', side_effect=[{'a': ['p']}, {'a': ['q']}]) as lookup:
             worker.serve()
         results = [json.loads(line)['result'] for line in stdout.buffer.getvalue().splitlines()]

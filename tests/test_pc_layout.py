@@ -24,6 +24,19 @@ class Paths(unittest.TestCase):
    self.assertEqual(requested_bundles(self.roots,['char_007_test.ab']),[])
    downloaded=self.file(root,other)
    self.assertEqual(requested_bundles(self.roots,['char_007_test.ab']),[(other,downloaded)])
+ def test_a_download_from_before_content_tags_is_found_while_its_content_is_the_listed_one(self):
+  from pc_layout import clear_game_cache
+  self.addCleanup(clear_game_cache)
+  root,name=self.roots[0],'audio/sound_beta_2/voice/char_002_amiya.ab'
+  file=self.file(root,name)
+  def write(md5):
+   (root/'hot_update_list.json').write_text(json.dumps({'versionId':'1','abInfos':[{'name':name.replace('.ab','.9929b6.ab'),'hash':'h','md5':'AB12','abSize':7}]}),encoding='utf-8')
+   (root/'persistent_res_list.json').write_text(json.dumps({'abInfos':[{'name':name,'md5':md5,'abSize':7}]}),encoding='utf-8')
+   clear_game_cache()
+  write('ab12')
+  self.assertEqual(requested_bundles(self.roots,[name]),[(name,file)])
+  write('cd34')
+  self.assertEqual(requested_bundles(self.roots,[name]),[])
  def test_tagged_fallback_without_a_list_uses_the_real_filename(self):
   original=self.file(self.roots[1],'avg/imgs/cg.abcdef.ab')
   self.assertEqual(requested_bundles(self.roots,['wrapper/imgs/cg.ab']),[('avg/imgs/cg.ab',original)])
@@ -148,17 +161,6 @@ class Paths(unittest.TestCase):
   self.file(self.roots[1],'skinpack/char_001_demo.ab')
   with patch('pc_layout._bundle_index',side_effect=AssertionError('Whole game scan')):
    self.assertEqual(requested_bundles(self.roots,['skinpack/char_001_demo.ab']),[('skinpack/char_001_demo.ab',expected)])
- def test_export_requires_explicit_valid_selection(self):
-  from worker import export_selected
-  source=self.root/'source';source.mkdir();output=self.root/'out'
-  request={'source':str(source),'output':str(output)}
-  plans=[{'id':'one','target':'image.png','bundle':'avg/imgs/cg.ab','resource':'image.png'}]
-  payloads={'image.png':('image.png',b'payload','one')}
-  with self.assertRaises(ValueError):export_selected(request,plans,payloads,True)
-  self.assertFalse(output.exists())
-  self.assertEqual(export_selected({**request,'selectedIds':['one']},plans,payloads,True),{'one'})
-  self.assertEqual((output/'image.png').read_bytes(),b'payload')
-  self.assertTrue((output/'.qaqr-resources.json').is_file())
  def test_material_alpha_merge_and_dimensions(self):
   from worker import texture_image
   from PIL import Image

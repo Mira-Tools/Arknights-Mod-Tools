@@ -4,6 +4,7 @@ from pathlib import Path
 from PIL import Image, ImageChops, ImageFilter
 
 from pc_layout import checked_file
+from pictures import MAX_PIXELS
 from stock import pixels
 from texture_pairs import normalized
 
@@ -18,7 +19,7 @@ def inspect(version):
         file = checked_file(root, binding['file'])
         if name.endswith('.png'):
             with Image.open(file) as im:
-                if im.is_animated or im.width * im.height > 32_000_000:
+                if im.is_animated or im.width * im.height > MAX_PIXELS:
                     raise ValueError('Unsupported texture: ' + name)
                 signature = pixels(im)
         else:

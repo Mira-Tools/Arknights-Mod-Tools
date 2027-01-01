@@ -4,6 +4,8 @@ from pathlib import PurePosixPath
 
 from PIL import Image
 
+from errors import Reason
+
 ART_MASK = re.compile(r'^(char_\d+_[a-z0-9]+)__texture_(\1_.+)$')
 MASK = '[alpha].png'
 
@@ -41,7 +43,7 @@ def companions(items):
 def read_rgba(file):
     with Image.open(file) as image:
         if image.width * image.height > 64 * 1024 * 1024:
-            raise ValueError("Texture is too large")
+            raise Reason("pictureTooLarge", "Texture is too large")
         if image.mode == 'RGBA':
             image.load()
             return image

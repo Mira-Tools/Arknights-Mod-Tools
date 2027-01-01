@@ -1,10 +1,11 @@
-"""Bounded spatial reconstruction for colour textures, never masks or data maps in isolation."""
+"""Which pages the chosen quality concerns, and how a page stores its transparency."""
 import ctypes
 import re
-import sys
 from functools import lru_cache
-from pathlib import Path
-from PIL import Image, ImageChops, ImageFilter
+
+from PIL import ImageChops
+
+import native
 
 
 def bundle_quality(settings, path):
@@ -54,210 +55,14 @@ def page_enabled(rule, target):
     return True
 
 
-def spine_size(size):
-    # A page refers to logical units in the atlas. Limit the physical page
-    # independently, avoiding a 4x allocation for already detailed artwork.
-    w, h = size
-    if min(w, h) >= 64 and max(w, h) <= 768:
-        return w * 2, h * 2
-    return size
-
-
-def art_size(size, original=None):
-    w, h = size
-    if min(w, h) < 128 or max(w, h) > 1536:
-        return size
-    if original:
-        # The PC Sprite carries its own rectangle and pivot in native pixels.
-        # Do not resize a crop or a deliberately higher resolution replacement.
-        x, y = original
-        if x > w and y > h and max(x, y) <= 4096 and abs(x * h - w * y) <= max(x, y):
-            return original
-    elif max(size) <= 1024:
-        return w * 2, h * 2
-    return size
-
-
-def repair_split_edges(rgba):
-    """Limit bright fringes in a premultiplied atlas with a separate mask.
-
-    Independently block-compressed colour and coverage can disagree at a
-    contour. Even RGB <= alpha can be much brighter than the adjacent fill.
-    Bound only suspect transition texels with an opaque neighbour. Leave
-    interior highlights and translucent regions without a reference alone.
-    """
-    if rgba.mode == 'RGBA' and 0 < min(rgba.size) and max(rgba.size) <= 2048 and (kernels := _pixel_kernels()):
-        data = ctypes.create_string_buffer(rgba.tobytes(), rgba.width * rgba.height * 4)
-        kernels[1](data, *rgba.size)
-        return Image.frombuffer('RGBA', rgba.size, data, 'raw', 'RGBA', 0, 1)
-    alpha = rgba.getchannel('A')
-    histogram = alpha.histogram()
-    if histogram[255] == rgba.width * rgba.height or not sum(histogram[248:]):
-        return rgba
-    channels = rgba.split()[:3]
-    # RGBa is Pillow's premultiplied mode. Decode the reference colour
-    # using its own coverage, including almost-opaque compressed texels.
-    reference = Image.frombytes('RGBa', rgba.size, rgba.tobytes()).convert('RGBA')
-    opaque = alpha.point(lambda a: 255 if a >= 248 else 0)
-    expand = ImageFilter.MaxFilter(3)
-    edge = ImageChops.subtract(opaque.filter(expand), opaque)
-    limits, excess = [], []
-    for i, channel in enumerate(channels):
-        neighbour = ImageChops.darker(reference.getchannel(i), opaque).filter(expand)
-        limit = ImageChops.multiply(neighbour, alpha)
-        limits.append(limit)
-        excess.append(ImageChops.subtract(channel, limit))
-    # A single brighter channel can be an intentional coloured line.
-    lo, hi = ImageChops.darker, ImageChops.lighter
-    r, g, b = excess
-    majority = hi(lo(r, g), lo(hi(r, g), b))
-    over = ImageChops.subtract(hi(hi(channels[0], channels[1]), channels[2]), alpha)
-    suspect = lo(edge, hi(majority, over).point(lambda x: 255 if x > 5 else 0))
-    fixed = [Image.composite(lo(channel, limit), channel, suspect)
-             for channel, limit in zip(channels, limits)]
-    return Image.merge('RGBA', (*fixed, alpha))
-
-
 @lru_cache(maxsize=1)
-def _spine_library():
-    if getattr(sys, 'frozen', False):
-        dll = Path(sys._MEIPASS) / 'SpineScale.dll'
-    else:
-        dll = Path(__file__).resolve().parents[1] / 'build/native/SpineScale.dll'
-        if not dll.is_file():
-            return None  # Source-only tests without the native build.
-    return ctypes.CDLL(str(dll))
-
-
-@lru_cache(maxsize=1)
-def _pixel_kernels():
-    dll = _spine_library()
-    if not dll or not hasattr(dll, 'count_page_alpha') or not hasattr(dll, 'repair_page_edges'):
+def _count_page_alpha():
+    library = native.library()
+    if not library or not hasattr(library, 'count_page_alpha'):
         return None
-    count = dll.count_page_alpha
-    count.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint64)]
-    count.restype = None
-    repair = dll.repair_page_edges
-    repair.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
-    repair.restype = None
-    return count, repair
-
-
-@lru_cache(maxsize=1)
-def _spine_kernel():
-    dll = _spine_library()
-    if not dll:
-        return None
-    func = dll.scale_page
-    func.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
-    func.restype = ctypes.c_int
-    return func
-
-
-def reconstruct(image, size, *, premultiplied=False, split=False, chibi=False):
-    """Interpolate on coverage-weighted channels. Cap overshoot against a
-    bilinear reference so fine dark strokes do not acquire bright fringes."""
-    split = split and max(image.size) <= 2048
-    if split and premultiplied:
-        image = repair_split_edges(image)
-    if image.size == size:
-        return image
-    rgba = image if image.mode == 'RGBA' else image.convert('RGBA')
-    if (chibi or split) and size == spine_size(rgba.size) and (kernel := _spine_kernel()):
-        dest = ctypes.create_string_buffer(size[0]*size[1]*4)
-        if not kernel(rgba.tobytes(), dest, *rgba.size, int(premultiplied)):
-            raise ValueError('Sprite page reconstruction failed')
-        return Image.frombuffer('RGBA', size, dest, 'raw', 'RGBA', 0, 1)
-    rgb = rgba.convert('RGB') if premultiplied else Image.merge('RGB', rgba.convert('RGBa').split()[:3])
-    alpha = rgba.getchannel('A')
-    def detail(channel):
-        smooth = channel.resize(size, Image.Resampling.BILINEAR)
-        sharp = channel.resize(size, Image.Resampling.LANCZOS).filter(
-            ImageFilter.UnsharpMask(radius=1.2, percent=45, threshold=3))
-        # Constrain overshoot even around thin strokes. ImageChops runs
-        # these bounded operations in native code, outside the UI process.
-        upper = ImageChops.add(smooth, smooth, scale=2, offset=22)
-        lower = ImageChops.add(smooth, smooth, scale=2, offset=-22)
-        return ImageChops.lighter(lower, ImageChops.darker(upper, sharp))
-    if split and premultiplied:
-        # Sharpen only solid interiors. Applying two independent nonlinear
-        # filters across an edge would undo the coverage correction above.
-        solid = alpha.point(lambda v: 255 if v == 255 else 0).filter(ImageFilter.MinFilter(3))
-        weight = solid.resize(size, Image.Resampling.BILINEAR).point(lambda v: 255 if v == 255 else 0)
-        colour = Image.composite(detail(rgb), rgb.resize(size, Image.Resampling.BILINEAR), weight)
-        coverage = alpha.resize(size, Image.Resampling.BILINEAR)
-        return Image.merge('RGBA', (*[ImageChops.darker(c, coverage) for c in colour.split()], coverage))
-    colour = detail(rgb)
-    if alpha.getextrema() == (255, 255):
-        return colour.convert('RGBA')
-    coverage = detail(alpha)
-    channels = [ImageChops.darker(c, coverage) for c in colour.split()]
-    result = Image.merge('RGBA' if premultiplied else 'RGBa', (*channels, coverage))
-    return result.convert('RGBA')
-
-
-def can_reference(size, other):
-    """A reference must provide finer texels on the same normalised grid."""
-    w, h = size
-    x, y = other
-    return (64 <= min(w, h) and max(w, h) <= 1024 and max(x, y) <= 2048 and x > w and y > h
-            and abs(x*h - y*w) <= 2*max(x, y))
-
-
-def pc_page(image, texture, logical, name, scripts):
-    """Use whole-page correspondence only when both original scripts match."""
-    size = texture.m_Width, texture.m_Height
-    if not (64 <= min(image.size) and max(image.size) <= 1024 and max(size) <= 2048
-            and all(y>x for x,y in zip(image.size, size))):
-        return None
-    from worker import texture_picture
-    import stock
-    reference = texture_picture(texture).convert('RGBA')
-    if any(src != ref for src, ref in scripts.values()):
-        import atlas_reference
-        try:
-            return atlas_reference.restore(image, reference, scripts)
-        except (ValueError, KeyError, IndexError, UnicodeError, TypeError, OverflowError):
-            return None
-    pristine = stock.matches(logical, name, stock.pixels(image))
-    return guided_page(image, reference, not has_straight_alpha(image), pristine)
-
-
-def guided_page(image, reference, premultiplied, pristine=False):
-    """Use a verified high-resolution counterpart for unchanged data. When
-    the Mod differs, preserve its colour and transfer only the missing high
-    frequencies, excluding changed neighbourhoods and incompatible layouts."""
-    if not can_reference(image.size, reference.size) or has_straight_alpha(reference) == premultiplied:
-        return None
-    if pristine:
-        return reference
-    def visible(im):
-        return im if premultiplied else Image.frombytes('RGBA', im.size, im.convert('RGBa').tobytes())
-    def resize(im, size):
-        return Image.merge('RGBA', [channel.resize(size, Image.Resampling.LANCZOS) for channel in im.split()])
-    original = visible(reference)
-    src = visible(image)
-    reduced = resize(original, src.size)
-    # Compare before sharpening to avoid injecting the original contours
-    # into a moved or redrawn attachment. Protect both sides of each edit.
-    diff = ImageChops.difference(src, reduced)
-    planes = diff.split()
-    delta = ImageChops.lighter(ImageChops.lighter(*planes[:2]), ImageChops.lighter(*planes[2:]))
-    if sum(delta.histogram()[44:]) > src.width * src.height * .08:
-        return None
-    region = delta.filter(ImageFilter.BoxBlur(1)).point(lambda d: min(255, max(0, (d - 8)*14)))
-    edits = ImageChops.lighter(region, delta.point(lambda d: 255 if d >= 44 else 0))
-    protected = edits.filter(ImageFilter.MaxFilter(5)).resize(original.size, Image.Resampling.BILINEAR)
-    # Bound the detail residual, never blend the PC colours into the Mod.
-    base = visible(reconstruct(image, original.size, premultiplied=premultiplied))
-    high = ImageChops.subtract(original, resize(reduced, original.size), offset=128)
-    high = high.point([max(100, min(156, v)) for v in range(256)] * 4)
-    detailed = ImageChops.add(base, high, offset=-128)
-    result = Image.composite(base, detailed, protected)
-    a = result.getchannel('A')
-    result = Image.merge('RGBA' if premultiplied else 'RGBa',
-                         (*[ImageChops.darker(c, a) for c in result.split()[:3]], a))
-    return result.convert('RGBA')
+    library.count_page_alpha.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint64)]
+    library.count_page_alpha.restype = None
+    return library.count_page_alpha
 
 
 def has_straight_alpha(picture):
@@ -270,14 +75,14 @@ def has_straight_alpha(picture):
     # and masks are local to a strip, including on multi-page illustrations.
     transparent = coloured = samples = over = 0
     rows = max(1, (256 * 1024) // max(1, picture.width))
-    kernels = _pixel_kernels() if picture.mode == 'RGBA' else None
-    if kernels:
+    count = _count_page_alpha() if picture.mode == 'RGBA' else None
+    if count:
         counts = (ctypes.c_uint64 * 4)()
     for top in range(0, picture.height, rows):
         bottom = min(top + rows, picture.height)
         strip = picture if rows >= picture.height else picture.crop((0, top, picture.width, bottom))
-        if kernels:
-            kernels[0](strip.tobytes(), strip.width * strip.height, counts)
+        if count:
+            count(strip.tobytes(), strip.width * strip.height, counts)
             transparent, coloured, samples, over = counts
             if coloured > (transparent + (picture.height - bottom) * picture.width) // 100:
                 return True

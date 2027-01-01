@@ -9,9 +9,8 @@ import re
 import struct
 from functools import lru_cache
 
-import UnityPy
-
-from pc_layout import bundle_assets, checked_file
+from pc_layout import _current_file, bundle_assets, checked_file
+from worker import UnityPy
 
 # CharWordTable: 0 charWords, a vector of (key, CharWordData) entries.
 # CharWordData: 1 wordKey, 3 voiceId, 5 voiceTitle.
@@ -58,13 +57,18 @@ def _table_paths(roots):
     return tuple(found)
 
 
+def game_file(roots, relative):
+    """The present file of a bundle. Tables lie in anon/*.bin, which the update list does not name."""
+    return next((file for root in roots if (file := _current_file(root, relative, roots) or checked_file(root, relative)).is_file()), None)
+
+
 def table_bytes(roots, name):
     """The data of a game table by its asset name (charword_table), or None."""
     prefix = 'dyn/gamedata/excel/' + name
     for relative, paths in _table_paths(tuple(roots)):
         if not any(path.startswith(prefix) for path in paths):
             continue
-        file = next((file for root in roots if (file := checked_file(root, relative)).is_file()), None)
+        file = game_file(roots, relative)
         if file is None:
             continue
         for obj in UnityPy.load(file.read_bytes()).objects:

@@ -59,24 +59,15 @@ class ManagedBindings(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 run({"source": str(self.mod), "bindings": invalid})
 
-    def test_multi_scope_reload_matches_only_supplied_and_physical_bundles(self):
-        game = self.base / "game/Arknights.exe"
-        game.parent.mkdir()
-        game.write_bytes(b"unused")
-        bundles = game.parent / "Arknights_Data/StreamingAssets/AB/Windows/chararts"
-        bundles.mkdir(parents=True)
-        for stem in "abc":
-            (bundles / (stem + ".ab")).write_bytes(b"unused")
-        source = self.base / "deployed"
-        source.mkdir()
-        first = self.mod / "one"
-        second = self.mod / "two"
-        payload = {"action": "build-bundles", "source": str(source), "gamePath": str(game),
-                   "scopeSources": [str(first), str(second)], "output": str(self.base / "patch"),
-                   "scopeBindings": [None, {"bindings": [{**self.second, "file": "resource.skel"}]}]}
-        with self.assertRaisesRegex(ValueError, "scope bindings"):
-            run({**payload, "scopeBindings": [None]})
-        with patch("bundle_builder.bundle_records", side_effect=AssertionError("No package parsing needed")):
-            result = run(payload)
-        self.assertEqual(result["managedBindingsVersion"], 1)
-        self.assertEqual(sorted(item["logical"] for item in result["removedBundles"]), ["chararts/a.ab", "chararts/b.ab"])
+    def test_a_binding_keeps_the_object_it_names(self):
+        import json
+        from pc_layout import RESOURCE_MANIFEST, read_bindings
+        row = {'file': 'a.png', 'bundle': 'chararts/x.ab', 'target': 'a.png', 'pathId': '-8123456789012345678', 'type': 'Texture2D', 'name': 'a'}
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            (root / 'a.png').write_bytes(b'x')
+            (root / RESOURCE_MANIFEST).write_text(json.dumps({'schemaVersion': 1, 'resources': [row]}), encoding='utf-8')
+            self.assertEqual(read_bindings(root), {root / 'a.png': {key: value for key, value in row.items() if key != 'file'}})
+            (root / RESOURCE_MANIFEST).write_text(json.dumps({'schemaVersion': 1, 'resources': [{**row, 'pathId': '1e5'}]}), encoding='utf-8')
+            with self.assertRaises(ValueError):
+                read_bindings(root)

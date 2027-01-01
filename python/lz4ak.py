@@ -2,27 +2,14 @@
 # Copyright (c) 2022-2026, Harry Huang. See licenses/Ark-Unpacker-LICENSE.txt.
 # The original implementation credits Kengxxiao and MooncellWiki/UnityPy.
 import ctypes
-import sys
-from functools import lru_cache
-from pathlib import Path
 
 import lz4.block
 
+import native
 
-@lru_cache(maxsize=1)
+
 def _normalizer():
-    """The frozen worker ships this helper. Source-only builds can run without it."""
-    if getattr(sys, 'frozen', False):
-        dll = Path(sys._MEIPASS) / 'SpineScale.dll'
-    else:
-        dll = Path(__file__).resolve().parents[1] / 'build/native/SpineScale.dll'
-        if not dll.is_file():
-            return None
-    func = getattr(ctypes.CDLL(str(dll)), 'normalize_lz4ak', None)
-    if func is not None:
-        func.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t)
-        func.restype = ctypes.c_int
-    return func
+    return native.function('normalize_lz4ak', ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t)
 
 
 _ERRORS = ('', 'Invalid LZ4AK block size', 'Truncated LZ4AK length', 'Invalid LZ4AK literal',
@@ -33,9 +20,9 @@ def decompress_lz4ak(data, size):
     if size < 0 or size > 256 * 1024 * 1024:
         raise ValueError("Invalid LZ4AK block size")
     fixed = bytearray(data)
-    native = _normalizer()
-    if native is not None and fixed:
-        code = native(ctypes.byref(ctypes.c_ubyte.from_buffer(fixed)), len(fixed), size)
+    normalize = _normalizer()
+    if normalize is not None and fixed:
+        code = normalize(ctypes.byref(ctypes.c_ubyte.from_buffer(fixed)), len(fixed), size)
         if code:
             raise ValueError(_ERRORS[code])
     else:

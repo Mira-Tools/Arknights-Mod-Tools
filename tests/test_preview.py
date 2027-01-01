@@ -3,7 +3,7 @@ from pathlib import Path
 from unittest.mock import patch
 from types import SimpleNamespace
 sys.path.insert(0, str(Path(os.environ.get('QAQR_ARKNIGHTS_TOOLS', Path(__file__).resolve().parents[1])) / 'python'))
-import preview, spine
+import model_settings, preview, spine
 
 
 def varint(value):
@@ -107,18 +107,25 @@ class SpineFiles(unittest.TestCase):
         mod = b'\xef\xbb\xbf {"skeleton": {"hash":"4.3.17","spine": "4.3.17"}, "bones":[{"name":"root"}]}'
         original = b'{"skeleton":{"spine":"3.8.9"},"bones":[{"name":"root"}]}'
         self.assertEqual(spine.for_game(mod, original), mod.replace(b' "4.3.17"', b' "3.8.9"'))
-        self.assertEqual(spine.for_game(mod, skeleton('3.8.9')), mod.replace(b' "4.3.17"', b' "3.8.9"'))
-        self.assertEqual(spine.for_game(skeleton('4.3.17'), original), skeleton('3.8.9'))
         with self.assertRaisesRegex(ValueError, 'Incompatible Spine'):
             spine.for_game(b'not a skeleton', skeleton())
         with self.assertRaisesRegex(ValueError, 'Unsupported Spine'):
             spine.for_game(mod.replace(b'"bones"', b'"physics":[], "bones"'), original)
 
-    def test_same_version_keeps_the_mod_encoding_in_either_direction(self):
-        text = b'{"skeleton":{"spine":"3.8.99"},"bones":[{"name":"root"}]}'
+    def test_a_model_takes_the_form_of_the_asset_it_replaces(self):
+        # The game reads an asset by its name. JSON in a binary asset would show nothing.
         binary = skeleton()
-        self.assertIs(spine.for_game(text, binary), text)
-        self.assertIs(spine.for_game(binary, text), binary)
+        model = spine.read_skeleton(binary)
+        model.pop('events', None)
+        text = json.dumps(model).encode()
+        for version in ('3.8.99', '3.8.9'):
+            written = spine.for_game(text, skeleton(version))
+            self.assertFalse(written.startswith(b'{'))
+            read = spine.read_skeleton(written)
+            self.assertEqual((read['skeleton']['spine'], read['bones'], read['skins'], read['animations']), (version, model['bones'], model['skins'], model['animations']))
+        back = spine.for_game(binary, b'{"skeleton":{"spine":"3.8.9"},"bones":[{"name":"root"}]}')
+        self.assertEqual(spine.read_json_skeleton(back)['skeleton']['spine'], '3.8.9')
+        self.assertIs(spine.for_game(binary, skeleton()), binary)
 
     def test_atlas_regions_keep_rotation_trim_and_page(self):
         atlas = spine.read_atlas('\npage1.png\nsize: 64,32\nformat: RGBA8888\nfilter: Linear,Linear\nrepeat: none\na\n  rotate: true\n  xy: 2, 4\n  size: 10, 20\n  orig: 12, 24\n  offset: 1, 2\n  index: -1\n\npage2.png\nsize: 16,16\nb\n  rotate: 180\n  xy: 0, 0\n  size: 4, 4\n')
@@ -177,30 +184,6 @@ class LooseMod(unittest.TestCase):
         item, value = next(iter(result['results'].items()))
         self.assertEqual((self.output / item / value['image']).read_bytes(), (self.root / 'resources' / name).read_bytes())
 
-    def test_raw_and_enhanced_requests_reuse_a_listing_but_keep_their_own_pixels(self):
-        import io
-        import worker
-        from PIL import Image
-        name = 'illust_char_001_demo.png'
-        Image.new('RGBA', (128, 128), 'red').save(self.root / 'resources' / name)
-        answers = io.BytesIO()
-
-        def messages():
-            source = str(self.root)
-            yield json.dumps({'id': 1, 'request': dict(action='preview-index', cacheKey='demo', source=source)}).encode()
-            item = next(it['id'] for it in json.loads(answers.getvalue())['result']['items'] if it['name'] == name)
-            for i, enabled in enumerate([False, True, False], 2):
-                request = dict(action='preview-extract', cacheKey='demo' if enabled else 'demo-raw', source=source,
-                               output=str(self.output / str(i)), enhance=enabled, items=[item])
-                yield json.dumps({'id': i, 'request': request}).encode()
-
-        with patch.object(sys, 'stdin', SimpleNamespace(buffer=messages())), patch.object(sys, 'stdout', SimpleNamespace(buffer=answers)), \
-                patch('preview.Contents', wraps=preview.Contents) as opened:
-            worker.serve()
-        self.assertEqual(opened.call_count, 1)
-        sizes = [next(iter(json.loads(line)['result']['results'].values()))['width'] for line in answers.getvalue().splitlines()[1:]]
-        self.assertEqual(sizes, [128, 256, 128])
-
     def test_a_transient_missing_picture_leaves_no_finished_item(self):
         request = {'source': str(self.root), 'output': str(self.output)}
         contents = preview.Contents(request)
@@ -243,7 +226,7 @@ class LooseMod(unittest.TestCase):
         kinds = {item['name']: (item['kind'], item.get('category')) for item in index['items']}
         # The base chibi has no atlas here and there is no game to take it from: it is not listed.
         # The low-resolution copy of the illustration is left out.
-        self.assertEqual(kinds, {'dyn_illust_char_001_demo': ('spine', 'dynamic'), 'illust_char_001_demo.png': ('image', 'illustration'), 'char_001_demo__texture_glow.png': ('image', 'effect'), 'voice.wav': ('audio', None)})
+        self.assertEqual(kinds, {'dyn_illust_char_001_demo': ('spine', 'dynamic'), 'illust_char_001_demo.png': ('image', 'illustration'), 'char_001_demo__texture_glow.png': ('image', 'effect'), 'voice': ('audio', None)})
         model = next(item for item in index['items'] if item['name'] == 'dyn_illust_char_001_demo')
         self.assertEqual((model['role'], model['subject']), ('dynamic', 'char_001_demo'))
         self.assertNotIn('borrowed', model)
@@ -262,9 +245,14 @@ class LooseMod(unittest.TestCase):
         results = preview.extract({'source': str(self.root), 'output': str(self.output), 'items': ids})['results']
         written = self.output / model['id']
         description = json.loads((written / 'model.json').read_text(encoding='utf-8'))
-        self.assertEqual(description['role'], 'dynamic')
-        self.assertEqual(description['skeleton']['slots'][0]['attachment'], 'body')
-        self.assertEqual(description['atlas']['pages'][0]['image'], 'page1.png')
+        files = self.root / 'resources'
+        self.assertEqual((description['version'], description['role'], description['skeleton']), (3, 'dynamic', 'skeleton.skel'))
+        # Skeleton and atlas are the Mod's own files. Whoever shows them reads them.
+        self.assertEqual((written / 'skeleton.skel').read_bytes(), (files / 'dyn_illust_char_001_demo.skel').read_bytes())
+        [atlas] = description['atlases']
+        self.assertEqual((written / atlas['file']).read_bytes(), (files / 'dyn_illust_char_001_demo.atlas').read_bytes())
+        page = str(files / 'dyn_illust_char_001_demo').replace('/', os.sep)
+        self.assertEqual(atlas['pages'], [{'image': 'page1.png', 'mask': None, 'width': 4, 'height': 4, 'origin': 'mod', 'from': {'file': page + '.png', 'mask': page + '[alpha].png'}}])
         from PIL import Image
         with Image.open(written / 'page1.png') as page:
             # The separate alpha texture is scaled to the page and taken from its red channel.
@@ -378,7 +366,7 @@ class LooseMod(unittest.TestCase):
         # The figure of the Mod is 4 pixels wide. In a game figure of 40 its face lies ten times further.
         objects[21-1].tree['m_Rect'] = {'width': 40, 'height': 80}
         groups = preview.portrait_groups({'spriteGroups': [group]}, preview.resolver(objects))
-        scaled, = contents.write_portrait(self.output, groups, lambda sprite, alpha, output: (4, 4))['variants']
+        scaled, = contents.write_portrait(self.output, groups, lambda sprite, alpha, out, name: {'width': 4, 'height': 4})['variants']
         self.assertEqual(scaled['face'], {'x': 1.5, 'y': 0.8, 'width': 0.8, 'height': 0.45})
         self.assertEqual((self.output / item / variant['image']).read_bytes(), (inputs / 'avg_npc_002-0.png').read_bytes())
         # Legacy single groups use plain numbers, capitalised placement fields and detached masks.
@@ -459,12 +447,13 @@ class LooseMod(unittest.TestCase):
             self.assertEqual(page.getpixel((0, 0)), (230, 145, 32, 96))
 
     def test_straight_pages_can_have_black_padding_and_bright_edges(self):
+        import quality
         from PIL import Image
         page = Image.new('RGBA', (20, 20))
         page.paste((48, 32, 17, 64), (0, 0, 10, 10))
-        self.assertFalse(preview.has_straight_alpha(page))
+        self.assertFalse(quality.has_straight_alpha(page))
         page.paste((224, 192, 144, 64), (0, 0, 10, 10))
-        self.assertTrue(preview.has_straight_alpha(page))
+        self.assertTrue(quality.has_straight_alpha(page))
 
     def test_a_busy_preview_directory_retries_publication_without_decoding_twice(self):
         request = {'source': str(self.root), 'output': str(self.output)}
@@ -602,7 +591,7 @@ class Camera(unittest.TestCase):
         trees = {oid: obj.tree for oid, obj in objects.items() if obj.type.name == 'MonoBehaviour'}
         # 2048 texture pixels show 20.48 world units = 2048 skeleton units; the screen shows 1920x1080 of them,
         # around the holder's origin seen from the skeleton (-100, 200).
-        self.assertEqual([round(value, 3) for value in preview.camera_views(objects, trees, preview.resolver(objects))[1]], [-1060.0, -340.0, 860.0, 740.0])
+        self.assertEqual([round(value, 3) for value in model_settings.camera_views(objects, trees, preview.resolver(objects))[1]], [-1060.0, -340.0, 860.0, 740.0])
 
 
 def flatbuffer_words(entries):
@@ -712,4 +701,4 @@ class FmodVorbis(unittest.TestCase):
         import fsb5
         unknown = next(value for value in range(1, 1 << 32) if value not in fsb5.setup_headers())
         self.assertEqual(fsb5.decode(fsb5_bank([b'\x00\x00'], unknown, 10)), (None, 'vorbisSetup'))
-        self.assertEqual(fsb5.decode(fsb5_bank([b'\x00\x00'], unknown, 10, codec=2)), (None, 'codec'))
+        self.assertEqual(fsb5.decode(fsb5_bank([b'\x00\x00'], unknown, 10, codec=7)), (None, 'codec'))

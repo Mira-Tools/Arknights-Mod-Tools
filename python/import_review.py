@@ -6,9 +6,11 @@ with different companions must still be offered to the user.
 import hashlib
 from pathlib import Path
 from PIL import Image
+import audio
 import preview_groups as previews
 import stock
 from pc_layout import checked_file, game_roots, requested_bundles
+from pictures import MAX_PIXELS
 from texture_pairs import normalized
 
 
@@ -24,7 +26,7 @@ def inventory(version, expected=None):
         file = checked_file(root, row['file'])
         if name.endswith('.png'):
             with Image.open(file) as image:
-                if image.is_animated or image.width * image.height > 32_000_000:
+                if image.is_animated or image.width * image.height > MAX_PIXELS:
                     raise ValueError('Unsupported texture')
                 result[name] = stock.pixels(image)
         else:
@@ -44,11 +46,17 @@ def baseline(game, logical):
     found = {}
     for record in bundle_records(paths[logical])[0]:
         name = normalized(record['target'])
-        found[name] = record if name not in found else None
+        # The extension of a sound says how a file is written, nothing about the clip.
+        names = [audio.stem(name) + suffix for suffix in audio.EXTENSIONS] if record['kind'] == 'audio' else [name]
+        for name in names:
+            found[name] = record if name not in found else None
     return found
 
 
 def script(record):
+    if record['kind'] == 'audio':
+        from worker import clip_data
+        return hashlib.sha256(clip_data(record['object'].read())).hexdigest()
     data = record['object'].read().m_Script
     raw = data.encode('utf-8', 'surrogateescape') if isinstance(data, str) else bytes(data)
     return hashlib.sha256(raw).hexdigest()
@@ -71,7 +79,7 @@ def compare_original(signatures, records, logical):
             if stock.pixels(image) != signature:
                 return None
             del image
-        elif record['kind'] != 'spine' or script(record) != signature:
+        elif record['kind'] not in ('spine', 'audio') or script(record) != signature:
             return None
     return 'pc'
 
@@ -113,7 +121,7 @@ def similar(source, other, kind, records):
                 # A different companion still needs a decision. Matching primary
                 # files need only their dimensions, even on a multi-page atlas.
                 with Image.open(page[0]) as image:
-                    if image.is_animated or image.width * image.height > 32_000_000:
+                    if image.is_animated or image.width * image.height > MAX_PIXELS:
                         return None
                     dims.append([image.size, image.size])
                 continue

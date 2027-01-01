@@ -79,7 +79,8 @@ class SingleChibi(unittest.TestCase):
     def test_a_chibi_that_no_single_prefab_owns_is_left_alone(self):
         records, skipped = self.records('char_001_demo', [('effect_holder', 'Spine', 'char_001_demo', False)])
         self.assertEqual([item['code'] for item in skipped], ['ambiguousSpine'])
-        self.assertFalse([record for record in records if record['target'].endswith('.skel')])
+        # Its skeleton can only be reached by the path id.
+        self.assertEqual([record['target'] for record in records if record['target'].endswith('.skel')], ['char_001_demo__id_0000000000000067.skel'])
 
     def test_two_sided_chibis_keep_their_names(self):
         records, skipped = self.records('char_001_demo', [('DefaultSkin', 'Front', 'char_001_demo', False), ('DefaultSkin', 'Back', 'char_001_demo', False)])

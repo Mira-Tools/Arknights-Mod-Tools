@@ -7,11 +7,10 @@ import re
 from collections import Counter, defaultdict
 from pathlib import PurePosixPath
 
-import UnityPy
-
-from gamedata import FlatBuffer, table_bytes
-from pc_layout import bundle_assets, checked_file, logical_path
+from gamedata import FlatBuffer, game_file, table_bytes
+from pc_layout import bundle_assets, logical_path
 from story_portraits import operator_id
+from worker import UnityPy
 
 SCRIPT_ROOT = 'dyn/gamedata/story/'
 PICTURES = ('avg/imgs/', 'avg/images/', 'avg/bg/', 'avg/backgrounds/')
@@ -106,7 +105,7 @@ def read_scripts(roots, manifest, stories, scripts):
                 wanted[path.casefold()] = ids
         if not wanted:
             continue
-        file = next((f for root in roots if (f := checked_file(root, relative)).is_file()), None)
+        file = game_file(roots, relative)
         if not file:
             continue
         env = UnityPy.load(file.read_bytes())

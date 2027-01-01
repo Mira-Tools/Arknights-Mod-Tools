@@ -49,22 +49,29 @@ function compile(sources, extra) {
 // Relative source paths and /pathmap keep local build paths out of our binaries.
 const includes = ['/I../vendor/minhook/include', '/I../vendor/minhook/src', '/I../native', `/pathmap:${root}=/src`];
 const common = ['/std:c++20', '/EHsc', ...includes];
-const cnn = require('./spine-kernel.cjs');
-cnn.weights(build);
-compile(['../native/spine_scale.cpp', '../native/lz4ak.cpp', '../native/preview_pixels.cpp'], [...common, '/I.', '/LD', '/Fenative/SpineScale.dll', '/link', '/Brepro']);
+// Only the texture encoder may use AVX2. It asks the processor before it does.
+compile(['../native/bc7.cpp'], [...common, '/arch:AVX2', '/c']);
+compile(['../native/lz4ak.cpp', '../native/preview_pixels.cpp', '../native/png.cpp'], [...common, '/I.', '/LD', '/Fenative/SpineScale.dll', 'native/bc7.obj', '/link', '/Brepro']);
+// UnityPy's own extension reads objects about eight times as fast as its Python code. Linked with the
+// static runtime, so that no copy of MSVCP140.dll is collected from wherever PATH leads.
+const home = JSON.parse(run(python, ['-c', 'import json, sys, sysconfig; print(json.dumps([sysconfig.get_path("include"), sys.base_prefix]))']));
+const boost = path.join(root, 'vendor/UnityPy/UnityPyBoost'), extension = path.join(objects, 'UnityPyBoost.pyd');
+fs.mkdirSync(path.join(objects, 'boost'), { recursive: true });
+run(cl, ['/nologo', '/O2', '/MT', '/std:c++20', '/EHsc', '/DNDEBUG', '/LD', '/I' + boost, '/I' + home[0], `/pathmap:${root}=/src`, '/Fonative\\boost\\', '/Fe' + extension,
+  ...fs.readdirSync(boost).filter(name => name.endsWith('.cpp')).map(name => path.join(boost, name)), '/link', '/Brepro', '/LIBPATH:' + path.join(home[1], 'libs')], { cwd: build, env: compilerEnv });
 if (process.argv.includes('--scale-only')) process.exit(0);
 const hookSources = ['buffer.c', 'hook.c', 'trampoline.c', 'hde/hde64.c'].map(file => '../vendor/minhook/src/' + file);
 compile(hookSources, [...includes, '/c']);
-// Preserve the runtime's existing object set. The new decoders belong only to the offline worker.
-const hookObjects = fs.readdirSync(objects)
-  .filter(file => file.endsWith('.obj') && file !== 'lz4ak.obj' && file !== 'preview_pixels.obj')
-  .map(file => path.join('native', file));
-compile(['../native/manifest.cpp', '../native/runtime.cpp', '../native/window.cpp', '../native/input.cpp'], [...common, '/LD', '/Fe../dist/loader/ArkRuntime.dll', ...hookObjects, '/link', '/Brepro']);
+const hookObjects = hookSources.map(file => path.join('native', path.basename(file, '.c') + '.obj'));
+// All of the runtime but its entry, which the tests include.
+const runtimeSources = ['bundles', 'refresh', 'vm', 'journal', 'manifest', 'validation', 'window', 'input'].map(name => `../native/${name}.cpp`);
+const identity = [...(version ? ['/DARK_VERSION=' + version] : []), ...(sourceCommit ? ['/DARK_COMMIT=' + sourceCommit.slice(0, 12)] : [])];
+compile(['../native/runtime.cpp', ...runtimeSources], [...common, ...identity, '/LD', '/Fe../dist/loader/ArkRuntime.dll', ...hookObjects, '/link', '/Brepro']);
 compile(['../native/manifest.cpp', '../native/validation.cpp', '../native/launcher.cpp'], [...common, '/Fe../dist/loader/ArkLoader.exe', '/link', '/Brepro']);
 if (process.argv.includes('--test')) {
   compile(['../native/manifest.cpp', '../native/validation.cpp', '../tests/native_tests.cpp'], [...common, '/Fenative/NativeTests.exe', '/link', '/Brepro']);
   console.log(run(path.join(objects, 'NativeTests.exe'), [path.join(build, 'manifest-test-' + Date.now())]));
-  compile(['../native/manifest.cpp', '../native/window.cpp', '../native/input.cpp', '../tests/runtime_tests.cpp'], [...common, '/Fenative/RuntimeTests.exe', ...hookObjects, '/link', '/Brepro']);
+  compile(['../tests/runtime_tests.cpp', ...runtimeSources], [...common, '/Fenative/RuntimeTests.exe', ...hookObjects, '/link', '/Brepro']);
   console.log(run(path.join(objects, 'RuntimeTests.exe'), [path.join(build, 'runtime-test-' + Date.now())], { timeout: 60000 }));
   compile(['../native/window.cpp', '../tests/window_tests.cpp'], [...common, '/Fenative/WindowTests.exe', '/link', '/Brepro']);
   console.log(run(path.join(objects, 'WindowTests.exe'), [], { timeout: 30000 }));
@@ -75,6 +82,8 @@ if (process.argv.includes('--test')) {
   compile(['../native/input.cpp', '../tests/input_tests.cpp'], [...common, '/Fenative/InputTests.exe', '/link', '/Brepro']);
   console.log(run(path.join(objects, 'InputTests.exe'), [], { timeout: 30000 }));
 }
+// The enlarger lies beside the worker. Building it takes a while and needs CMake, Ninja and vendor/ncnn.
+if (!process.argv.includes('--no-upscaler')) require('./upscale.cjs').buildUpscaler();
 const packages = process.env.QAQR_PY_PACKAGES || path.join(root, '.cache/packages');
 if (!fs.existsSync(path.join(packages, 'PyInstaller'))) console.log(run(python, ['-m', 'pip', 'install', '--target', packages, '-r', 'python/requirements.txt']));
 const tpk = path.join(root, 'vendor/UnityPy/UnityPy/resources/lzma.tpk');
@@ -82,6 +91,7 @@ if (fs.readFileSync(tpk).subarray(0, 42).toString().startsWith('version https://
 const staged = path.join(build, 'python'); fresh(staged);
 fs.cpSync(path.join(root, 'vendor/UnityPy/UnityPy'), path.join(staged, 'UnityPy'), { recursive: true });
 if (fs.readFileSync(path.join(staged, 'UnityPy/resources/lzma.tpk')).subarray(0, 42).toString().startsWith('version https://git-lfs.github.com/spec/')) throw Error('Fetch UnityPy Git LFS resources before building');
+fs.copyFileSync(extension, path.join(staged, 'UnityPy/UnityPyBoost.pyd'));
 const exportFile = path.join(staged, 'UnityPy/export/__init__.py');
 if (/AudioClipConverter/.test(fs.readFileSync(exportFile, 'utf8'))) throw Error('Use the reviewed Mira-Tools/UnityPy fork with audio decoding excluded');
 const workerEnv = { ...process.env, PYTHONPATH: [staged, packages].join(path.delimiter), PYINSTALLER_CONFIG_DIR: path.join(root, '.cache/pyinstaller') };
@@ -89,19 +99,19 @@ try { run(python, ['-c', 'import _brotli, lz4.block, PIL.Image, texture2ddecoder
 catch { throw Error('Python native dependencies do not match the build interpreter. Set QAQR_PYTHON to the interpreter used for QAQR_PY_PACKAGES, or install the pinned requirements for this interpreter.'); }
 const excluded = [
   'fmod_toolkit', 'pyfmodex', 'UnityPy.export.AudioClipConverter', 'tkinter', 'numpy', 'pandas', 'openpyxl', 'lxml', 'scipy', 'matplotlib',
-  // The worker accepts PNG textures. Its Pillow drawing calls only fill masks.
+  // UnityPy opens paths with fsspec, which brings asyncio. The worker gives it bytes.
+  'fsspec', 'asyncio',
+  // Its Pillow drawing calls only fill masks.
   'PIL.AvifImagePlugin', 'PIL._avif', 'PIL._imagingft', 'PIL._imagingtk',
 ];
 console.log(run(python, ['-m', 'PyInstaller', '--noconfirm', '--clean', '--onedir', '--name', 'ArknightsTools', '--distpath', dist, '--workpath', path.join(build, 'python-freeze'), '--specpath', build, '--paths', staged, '--paths', packages, '--collect-submodules', 'UnityPy', '--collect-data', 'UnityPy', '--collect-all', 'texture2ddecoder', '--collect-data', 'archspec', '--add-binary', path.join(objects, 'SpineScale.dll') + path.delimiter + '.', '--add-data', path.join(root, 'python/android_stock.bin') + path.delimiter + '.', '--add-data', path.join(root, 'python/vorbis_setups.bin') + path.delimiter + '.', ...excluded.flatMap(name => ['--exclude-module', name]), 'python/worker.py'], { env: workerEnv }));
 if (process.env.GITHUB_ACTIONS !== 'true') {
-  const smokeRoot = path.join(build, 'worker-smoke'); fresh(smokeRoot);
-  const workerSmoke = spawnSync(path.join(dist, 'ArknightsTools/ArknightsTools.exe'), [], { cwd: root, windowsHide: true, encoding: 'utf8', input: JSON.stringify({ source: smokeRoot }), timeout: 30000 });
+  const workerSmoke = spawnSync(path.join(dist, 'ArknightsTools/ArknightsTools.exe'), [], { cwd: root, windowsHide: true, encoding: 'utf8', input: JSON.stringify({ action: 'self-check' }), timeout: 30000 });
   let smokeResponse;
   try { smokeResponse = JSON.parse(workerSmoke.stdout || ''); } catch { throw Error('The frozen offline worker did not start: ' + (workerSmoke.error?.message || workerSmoke.stderr || 'empty output')); }
-  if (smokeResponse.success !== false || typeof smokeResponse.error !== 'string') throw Error('Unexpected frozen offline worker response');
+  if (!smokeResponse.success || !smokeResponse.typetree || !smokeResponse.kernels) throw Error('The frozen offline worker lacks a compiled part: ' + JSON.stringify(smokeResponse));
 }
 const licenses = path.join(dist, 'licenses'); fs.mkdirSync(licenses, { recursive: true });
-fs.copyFileSync(cnn.source, path.join(licenses, path.basename(cnn.source)));
 require('../cursor/build-qaqr.cjs').build({ output: path.join(dist, 'cursor'), test: process.argv.includes('--test') });
 fs.copyFileSync(path.join(root, 'LICENSE'), path.join(licenses, 'Arknights-Mod-Tools-LICENSE.txt'));
 fs.copyFileSync(path.join(root, 'vendor/minhook/LICENSE.txt'), path.join(licenses, 'MinHook-LICENSE.txt'));
@@ -118,5 +128,16 @@ for (const entry of fs.readdirSync(dist, { recursive: true, withFileTypes: true 
   if (/\/PIL\/_(avif|imagingft|imagingtk)\./i.test(relative)) throw Error('Unused Pillow backend in output: ' + relative);
   inventory[relative] = hash(file);
 }
-fs.writeFileSync(path.join(dist, 'component.json'), JSON.stringify({ schemaVersion: 1, protocol: 1, source: pins.repository, version, sourceCommit, sourceDirty, dependencies, buildStatus: 'compiled', gameRuntimeValidated: false, capabilities: ['current-pc-bundle-rebuild', 'incremental-bundle-validation-v1', 'manifest-error-v1', 'incremental-bundle-build-v8', 'texture-hd-v1', 'in-place-bundle-build-v1', 'assetbundle-file-redirection', 'single-mod-reload-v2', 'multi-mod-reload-v1', 'aspect-window-resize-v1', 'raw-mouse-coalesce-v1', 'binding-check-v1', 'partial-bindings-v1', 'matching-bundle-files-v1', 'content-preview-v1', 'preview-serve-v1', 'preview-operator-parts-v1', 'resource-names-v1'], files: inventory }, null, 2));
+const capabilities = [
+  // Builds and the loader.
+  'current-pc-bundle-rebuild', 'incremental-bundle-validation-v1', 'manifest-error-v1', 'incremental-bundle-build-v9', 'in-place-bundle-build-v1',
+  'assetbundle-file-redirection', 'single-mod-reload-v2', 'multi-mod-reload-v1', 'binding-check-v1', 'partial-bindings-v1', 'matching-bundle-files-v1',
+  'explicit-resources-v1', 'path-ids-v1', 'object-patches-v1', 'audio-build-v1', 'bundle-variants-v1', 'texture-hd-v1', 'texture-store-v1', 'enhance-v1',
+  // The running game.
+  'aspect-window-resize-v1', 'raw-mouse-coalesce-v1', 'runtime-status-v2', 'loaded-bundles-v1', 'launch-state-v1', 'runtime-cursor-v1', 'background-fps-v1', 'screen-refresh-v1',
+  // Imports, previews and lists.
+  'serve-all-v1', 'errors-v1', 'convert-v1', 'export-v1', 'skeleton-check-v1', 'content-preview-v1', 'preview-serve-v1', 'preview-operator-parts-v1',
+  'preview-raw-models-v1', 'preview-blocks-v1', 'texture-rows-v1', 'model-settings-v1', 'resource-names-v1',
+];
+fs.writeFileSync(path.join(dist, 'component.json'), JSON.stringify({ schemaVersion: 1, protocol: 1, source: pins.repository, version, sourceCommit, sourceDirty, dependencies, buildStatus: 'compiled', gameRuntimeValidated: false, capabilities, files: inventory }, null, 2));
 console.log('Built source-controlled loader and offline worker; no game executed.');

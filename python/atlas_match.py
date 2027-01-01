@@ -1,8 +1,45 @@
 """Compare single-page repacks without treating idle pose equality as motion equality."""
 import math
 from PIL import ImageChops
-from atlas_reference import _regions, _tile
 import spine
+
+
+def _regions(data, size):
+    atlas = spine.read_atlas(data.decode('utf-8-sig'))
+    if len(atlas['pages']) != 1 or not 0 < len(atlas['regions']) <= 2048:
+        return {}
+    page = atlas['pages'][0]
+    if size != (page.get('width'), page.get('height')):
+        return {}
+    used = Image.new('L', size)
+    result = {}
+    for r in atlas['regions']:
+        name = r['name']
+        values = [r[k] for k in ('x', 'y', 'width', 'height', 'originalWidth', 'originalHeight', 'offsetX', 'offsetY')]
+        if name in result or any(not 0 <= n <= 2048 or int(n) != n for n in values):
+            return {}
+        x, y, w, h, ow, oh, left, bottom = map(int, values)
+        if not w or not h or left+w > ow or bottom+h > oh:
+            return {}
+        sw, sh = (h, w) if r['rotate'] % 180 else (w, h)
+        box = (x, y, x+sw, y+sh)
+        if box[2] > size[0] or box[3] > size[1] or used.crop(box).getbbox():
+            return {}
+        used.paste(255, box)
+        result[name] = (box, r['rotate'], (ow, oh), (left, oh-bottom-h, left+w, oh-bottom))
+    return result
+
+
+def _tile(page, region):
+    box, angle, size, trim = region
+    tile = page.crop(box)
+    if angle:
+        tile = tile.rotate(-angle, expand=True)
+    if tile.size == size:
+        return tile
+    full = Image.new(page.mode, size)
+    full.paste(tile, trim)
+    return full
 
 
 def _canonical(model):

@@ -10,7 +10,6 @@ from PIL import Image
 import quality
 import stock
 import compare_parts
-import bundle_builder
 
 
 class TextureQuality(unittest.TestCase):
@@ -47,22 +46,6 @@ class TextureQuality(unittest.TestCase):
             self.assertTrue(stream.eof)
             self.assertFalse(stream.unused_data)
 
-    def test_native_edge_filter_matches_pillow_at_coverage_thresholds(self):
-        if not quality._pixel_kernels():
-            self.skipTest('Run tools/build.cjs --scale-only to build the pixel kernels')
-        import random
-        random_bytes = random.Random(143)
-        page = Image.frombytes('RGBA', (97, 83), random_bytes.randbytes(97 * 83 * 4))
-        levels = [0, 16, 17, 127, 239, 240, 247, 248, 249, 254, 255]
-        page.putalpha(Image.frombytes('L', page.size, bytes(random_bytes.choices(levels, k=97 * 83))))
-        original = page.tobytes()
-        with patch.object(quality, '_pixel_kernels', return_value=None):
-            reference = quality.repair_split_edges(page)
-            straight = quality.has_straight_alpha(page)
-        self.assertEqual(quality.repair_split_edges(page).tobytes(), reference.tobytes())
-        self.assertEqual(quality.has_straight_alpha(page), straight)
-        self.assertEqual(page.tobytes(), original)
-
     def test_large_page_fingerprints_preserve_invisible_colour_and_row_order(self):
         for mode in ('RGB', 'RGBA', 'P'):
             image = Image.new(mode, (1027, 1083))
@@ -72,7 +55,6 @@ class TextureQuality(unittest.TestCase):
             image.putpixel((1026, 1082), 1 if mode == 'P' else (5, 153, 87, 0)[:len(mode)])
             expected = hashlib.sha256(image.convert('RGBA').tobytes()).hexdigest()
             self.assertEqual(stock.pixels(image), '1027x1083:' + expected)
-            self.assertEqual(bundle_builder.pixels(image), (image.size, bytes.fromhex(expected)))
 
     def test_alpha_evidence_is_combined_across_strips(self):
         image = Image.new('RGBA', (1024, 1024), (0, 0, 0, 255))
@@ -89,30 +71,6 @@ class TextureQuality(unittest.TestCase):
         image.paste((9, 0, 0, 0), (0, 1023, 1024, 1024))
         self.assertTrue(quality.has_straight_alpha(image))
 
-    def test_embedded_alpha_is_not_an_independent_sharpening_channel(self):
-        if not quality._spine_kernel():
-            self.skipTest('Run tools/build.cjs --scale-only to build the native upscaler')
-        image = Image.new('RGBA', (128, 128), (255, 255, 255, 0))
-        fill = (112, 70, 54)
-        for x in range(128):
-            for y in range(128):
-                coverage = max(0, min(255, round(255*(y-19-.6*x+.5))))
-                if coverage:
-                    image.putpixel((x, y), (*fill, coverage))
-        result = quality.reconstruct(image, (256, 256), chibi=True)
-        for r, g, b, a in result.get_flattened_data():
-            if a:
-                self.assertEqual((r, g, b), fill)
-        # Location of the half-coverage edge should be stable across columns.
-        def error(im):
-            residuals = []
-            for x in range(16, 240):
-                y = next(i for i in range(256) if im.getpixel((x, i))[3] >= 128)
-                lo, hi = [im.getpixel((x, i))[3] for i in (y-1, y)]
-                residuals.append(y + (127.5-lo)/(hi-lo) - .6*x)
-            return max(residuals)-min(residuals)
-        self.assertLess(error(result), error(quality.reconstruct(image, result.size)) * .65)
-
     def test_rules_distinguish_skin_stage_and_both_facings(self):
         bundle = 'skinpack/char_4163_rosesa.ab'
         other = 'chararts/char_4163_rosesa.ab'
@@ -128,42 +86,6 @@ class TextureQuality(unittest.TestCase):
         self.assertFalse(quality.bundle_quality({'disabledOperators': ['char_4163_rosesa']}, bundle))
         self.assertFalse(quality.bundle_quality({'enabled': False}, bundle))
 
-    def test_reference_reuses_verified_original_and_keeps_local_repainting(self):
-        ref = Image.new('RGBA', (256, 256), (30, 70, 200, 255))
-        ref.paste('white', (120, 120, 130, 130))
-        low = ref.resize((128, 128))
-        self.assertIs(quality.guided_page(low, ref, True, True), ref)
-        low.paste('red', (48, 48, 80, 80))
-        result = quality.guided_page(low, ref, True)
-        self.assertEqual(result.getpixel((124, 124)), (255, 0, 0, 255))
-        self.assertIsNone(quality.guided_page(ref, low, True))
-
-    def test_split_pma_stays_neutral_when_two_same_coloured_parts_overlap(self):
-        fill = (194, 160, 110)
-        image = Image.new('RGBA', (96, 96))
-        image.paste((*fill, 255), (0, 0, 48, 96))
-        # All three channels remain <= coverage, yet the overlapping edge
-        # is visibly brighter than the identical fill below it.
-        image.paste((128, 118, 83, 128), (48, 0, 49, 96))
-        self.assertFalse(quality.has_straight_alpha(image))
-        fixed = quality.repair_split_edges(image)
-        self.assertEqual(fixed.getchannel('A').tobytes(), image.getchannel('A').tobytes())
-        self.assertEqual(fixed.getpixel((47, 16)), (*fill, 255))
-        for size in (image.size, (192, 192)):
-            result = quality.reconstruct(image, size, premultiplied=True, split=True)
-            for r, g, b, a in result.get_flattened_data():
-                for c, bg in zip((r, g, b), fill):
-                    self.assertLessEqual(c, a)
-                    self.assertLessEqual(c + round(bg * (255 - a) / 255), bg + 1)
-        colour, mask = bundle_builder.split_page(image.convert('RGB'), image.getchannel('A').convert('RGB'))
-        colour.putalpha(mask.getchannel('R'))
-        self.assertEqual(colour.tobytes(), result.tobytes())
-
-    def test_unrelated_translucent_regions_and_straight_pages_are_not_repaired(self):
-        fog = Image.new('RGBA', (96, 96), (32, 29, 30, 64))
-        self.assertEqual(quality.repair_split_edges(fog).tobytes(), fog.tobytes())
-        self.assertIsNone(bundle_builder.split_page(Image.new('RGB', fog.size, 'white'), fog.convert('RGB')))
-
     def test_report_both_facing_pages_and_masks_as_separate_files(self):
         with tempfile.TemporaryDirectory() as folder:
             def version(name, colour):
@@ -175,20 +97,6 @@ class TextureQuality(unittest.TestCase):
             self.assertEqual(len(diff['changes']), 4)
             self.assertTrue(diff['changes'][0]['name'].startswith('front_'))
             self.assertEqual([item['changed'] for item in diff['changes']], [9] * 4)
-
-    def test_opaque_padding_never_bleeds_and_premultiplied_channels_stay_bounded(self):
-        image = Image.new('RGBA', (128, 128), (255, 255, 255, 0))
-        image.paste((0, 0, 180, 180), (13, 12, 87, 95))
-        enlarged = quality.reconstruct(image, quality.spine_size(image.size))
-        self.assertEqual(enlarged.size, (256, 256))
-        self.assertEqual(enlarged.getchannel('R').getextrema(), (0, 0))
-        pma = quality.reconstruct(image, enlarged.size, premultiplied=True)
-        self.assertTrue(all(max(r, g, b) <= a for r, g, b, a in pma.get_flattened_data()))
-
-    def test_only_fill_proportional_art_and_never_reduce_large_pages(self):
-        self.assertEqual(quality.art_size((768, 512), (1536, 1024)), (1536, 1024))
-        self.assertEqual(quality.art_size((768, 512), (1536, 1020)), (768, 512))
-        self.assertEqual(quality.spine_size((1536, 1024)), (1536, 1024))
 
     def test_one_local_change_is_not_an_android_original(self):
         name = 'front_char_001_mock.png'

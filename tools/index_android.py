@@ -19,7 +19,7 @@ def fingerprints(file, bundle):
             yield key(bundle, name, pixels(texture_image(record)))
             if record.get('alphaObject') and not record.get('alphaAmbiguous') and record.get('alphaTransformCompatible', True):
                 yield key(bundle, name, pixels(texture_image(record, True)))
-        else:
+        elif record['kind'] == 'spine':
             script = record['object'].read().m_Script
             raw = script.encode('utf-8', 'surrogateescape') if isinstance(script, str) else bytes(script)
             yield key(bundle, name, hashlib.sha256(raw).hexdigest())

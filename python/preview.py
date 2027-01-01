@@ -4,8 +4,8 @@
 skeleton, atlas and page textures, pictures with their separate alpha merged,
 story portraits with their faces, audio, text, and every object of each bundle.
 `preview-extract` writes the listed items the manager asks for, each into a new
-directory of its own: plain JSON, PNG and audio files the manager shows as they
-are. A loose Mod that replaces only some files of a model borrows the rest from
+directory of its own: skeletons, atlases and textures as they are stored, PNG and
+audio files. Nothing is enlarged here. A loose Mod that replaces only some files of a model borrows the rest from
 the current game bundle (read only).
 """
 import hashlib
@@ -13,19 +13,20 @@ import json
 import os
 import re
 import shutil
+import struct
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
+import audio
 import fsb5
 import spine
-from quality import art_size, has_straight_alpha, pc_page, reconstruct, spine_size
-from texture_pairs import ART_MASK, scaled, use_mask
-from pc_layout import bundle_assets
-from pc_layout import CHARACTER, _current_file, _listed, checked_file, current_bundles, game_roots, logical_path, logical_stem, read_bindings, relative_path, requested_bundles
+from model_settings import bundle_trees, model_settings, object_name, resolver, settings_of
+from pictures import OTHER_FORMATS, save_png
+from preview_files import MAX_LOOSE, Files, Resource, model_resources, sprite_canvas, unhindered, whole_texture
+from texture_pairs import ART_MASK
+from pc_layout import CHARACTER, _current_file, _listed, bundle_assets, checked_file, current_bundles, game_roots, logical_path, logical_stem, read_bindings, relative_path, requested_bundles
 
-MAX_LOOSE = 256 * 1024 * 1024
 MAX_TEXT = 2 * 1024 * 1024
-MAX_PIXELS = 64 * 1024 * 1024
 AUDIO_EXTS = {'.wav': 'audio/wav', '.ogg': 'audio/ogg', '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4'}
 TEXT_EXTS = {'.txt', '.json', '.ini'}
 ALPHA = re.compile(r'(?:\[alph[ae]\]|_alpha)$', re.I)
@@ -139,74 +140,6 @@ def subject(name):
     return re.sub(r'_spb?$', '', re.sub(r'_start(?=[#@]|$)', '', stem, flags=re.I), flags=re.I)
 
 
-def camera_views(objects, trees, resolve):
-    """What the game's camera shows of each dynamic illustration, by its skeleton TextAsset.
-
-    The game renders the skeleton through a camera into a square texture (_maxSize, half its
-    height _cameraSize in world units) and shows that texture _adjustes[0].size wide, moved by
-    _adjustes[0].offset, on a 1920x1080 screen. The camera looks at the origin of the object that
-    holds the skeleton; the skeleton data's scale gives world units per skeleton unit. The result
-    is minX, minY, maxX, maxY in skeleton units, y up. Parts waiting outside it stay out."""
-    views = {}
-    for tree in trees.values():
-        if '_cameraSize' not in tree:
-            continue
-        component = trees.get((tree.get('_skeleton') or {}).get('m_PathID')) if (tree.get('_skeleton') or {}).get('m_FileID') == 0 else None
-        data = trees.get((component or {}).get('skeletonDataAsset', {}).get('m_PathID'))
-        skeleton = resolve((data or {}).get('skeletonJSON'), 'TextAsset')
-        holder = resolve((component or {}).get('m_GameObject'), 'GameObject')
-        size, scale = float(tree.get('_cameraSize') or 0), float((data or {}).get('scale') or 0)
-        if skeleton is None or holder is None or size <= 0 or scale <= 0:
-            continue
-        x = y = 0.0
-        for entry in holder.read_typetree().get('m_Component', []):
-            transform = resolve(entry.get('component'))
-            if transform is not None and transform.type.name in ('Transform', 'RectTransform'):
-                position = transform.read_typetree().get('m_LocalPosition', {})
-                x, y = float(position.get('x', 0)), float(position.get('y', 0))
-                break
-        maximum = tree.get('_maxSize') or {}
-        width, height = float(maximum.get('x') or 2048), float(maximum.get('y') or 2048)
-        adjust = (tree.get('_adjustes') or [{}])[0]
-        display = float((adjust.get('size') or {}).get('x') or width)
-        offset = adjust.get('offset') or {}
-        unit = size * 2 / scale / height
-        shown = display / width
-        half_width, half_height = min(1920 / shown, width) / 2, min(1080 / shown, height) / 2
-        px = min(max(-float(offset.get('x', 0)) / shown, -width / 2 + half_width), width / 2 - half_width)
-        py = min(max(-float(offset.get('y', 0)) / shown, -height / 2 + half_height), height / 2 - half_height)
-        center_x, center_y = -x / scale + px * unit, -y / scale + py * unit
-        views[skeleton.path_id] = [center_x - half_width * unit, center_y - half_height * unit, center_x + half_width * unit, center_y + half_height * unit]
-    return views
-
-
-def bundle_trees(objects):
-    trees = {}
-    for oid, obj in objects.items():
-        if obj.type.name == 'MonoBehaviour':
-            try:
-                trees[oid] = obj.read_typetree()
-            except Exception:
-                pass
-    return trees
-
-
-def resolver(objects):
-    def resolve(pointer, kind=None):
-        if not isinstance(pointer, dict) or pointer.get('m_FileID') != 0:
-            return None
-        obj = objects.get(pointer.get('m_PathID'))
-        return obj if obj is not None and (kind is None or obj.type.name == kind) else None
-    return resolve
-
-
-def object_name(obj):
-    """UnityPy can read the name without unpacking Sprite meshes or binary TextAsset scripts."""
-    peek = getattr(obj, 'peek_name', None)
-    name = peek() if peek is not None else None
-    return name if name is not None else obj.read().m_Name
-
-
 def material_textures(obj, cache):
     if obj.path_id not in cache:
         cache[obj.path_id] = dict(obj.read_typetree().get('m_SavedProperties', {}).get('m_TexEnvs', []))
@@ -314,142 +247,28 @@ def game_character_bundles(roots, ids):
     return [found[name] for name in sorted(found)]
 
 
-class Resource:
-    """A file of the Mod, or an object of a bundle, under the name the game knows it by."""
-
-    def __init__(self, name, source, origin='mod', file=None, obj=None, alpha=None, bundle=None):
-        self.name, self.source, self.origin, self.file, self.obj, self.alpha, self.bundle = name, source, origin, file, obj, alpha, bundle
-        self.fallback_alpha = False
-
-    def data(self):
-        if self.file is not None:
-            if self.file.stat().st_size > MAX_LOOSE:
-                raise ValueError('File is too large')
-            return self.file.read_bytes()
-        script = self.obj.read().m_Script
-        return script.encode('utf-8', 'surrogateescape') if isinstance(script, str) else bytes(script)
-
-    def picture(self):
-        from PIL import Image
-        if self.file is not None:
-            with Image.open(self.file) as image:
-                if image.width * image.height > MAX_PIXELS:
-                    raise ValueError('Texture is too large')
-                picture = image.convert('RGBA')
-        else:
-            from worker import texture_picture
-            data = self.obj.read()
-            if data.m_Width * data.m_Height > MAX_PIXELS:
-                raise ValueError('Texture is too large')
-            picture = texture_picture(data)
-            if picture.mode != 'RGBA':
-                picture = picture.convert('RGBA')
-        if self.alpha is not None and use_mask(picture, self.fallback_alpha):
-            # Unity's split alpha keeps the alpha in the red channel of a second texture.
-            alpha = self.alpha.picture().getchannel('R')
-            picture.putalpha(scaled(alpha, picture.size))
-        return picture
-
-    def write_png(self, output, enhance=False):
-        """Keep an already complete local PNG intact. A pack of expressions
-        can otherwise spend most of its first open re-encoding the same PNGs."""
-        if self.file is not None and self.alpha is None:
-            from PIL import Image
-            with Image.open(self.file) as image:
-                if image.width * image.height > MAX_PIXELS or self.file.stat().st_size > MAX_LOOSE:
-                    raise ValueError('Texture is too large')
-                if image.format == 'PNG' and not image.is_animated and (not enhance or art_size(image.size) == image.size):
-                    shutil.copyfile(self.file, output)
-                    return image.size
-        picture = self.picture()
-        if enhance:
-            picture = reconstruct(picture, art_size(picture.size))
-        save_png(picture, output)
-        return picture.size
-
-
-def model_resources(relative, skeleton, atlases, replacements=None):
-    """Use bound Mod pixels for the matching pages; keep the remaining parts
-    from this very skeleton, including any split-alpha companion."""
-    def part(obj, alpha=None):
-        override = replacements.get(id(obj)) if replacements else None
-        if override:
-            page = Resource(override.name, override.source, file=override.file, alpha=override.alpha or alpha)
-            # The original may use a separate mask while the Mod supplies full RGBA.
-            page.fallback_alpha = page.alpha is not None and page.alpha.origin == 'game'
-            return page
-        return Resource(object_name(obj), relative, origin='game' if replacements else 'mod', obj=obj, alpha=alpha)
-    return {'skeleton': part(skeleton),
-            'atlases': [(part(atlas), [part(main, part(alpha) if alpha else None) for main, alpha in pages])
-                        for atlas, pages in atlases]}
-
-
-def wav_length(resource):
-    """A loose WAV file's length from its header, without reading the samples."""
-    import io, wave
+def sound_length(file):
+    """The length of a sound file in seconds, or None. Only MP3 has to be read in full."""
     try:
-        with wave.open(io.BytesIO(resource.data())) as clip:
-            return round(clip.getnframes() / float(clip.getframerate() or 1), 3)
-    except Exception:
+        size = file.stat().st_size
+        with file.open('rb') as stream:
+            head = stream.read(65536)
+            kind = audio.sniff(head)
+            if kind == '.wav' and size > len(head):
+                (_, _, _, _, block, _), start, _ = audio._wav(head)
+                stored, = struct.unpack_from('<I', head, start - 4)
+                clip = audio.describe(head)
+                return round(min(stored, size - start) / block / clip.frequency, 3)
+            if kind == '.ogg' and size > 2 * len(head):
+                stream.seek(-len(head), os.SEEK_END)
+                head += stream.read()
+            elif size > MAX_LOOSE:
+                return None
+            elif kind != '.fsb':
+                head += stream.read()
+        return round(audio.describe(head).seconds, 3)
+    except (ValueError, struct.error, IndexError, ZeroDivisionError, OSError):
         return None
-
-
-def save_png(picture, file):
-    # Keep Pillow's metadata and colour handling for all but plain, large RGBA pages.
-    if (picture.mode != 'RGBA' or picture.info or picture.width * picture.height < 1024 * 1024
-            or max(picture.size) > 32768 or not isinstance(file, (str, Path))):
-        picture.save(file, format='PNG', compress_level=1)
-        return
-    from collections import deque
-    from concurrent.futures import ThreadPoolExecutor
-    import struct
-    import zlib
-
-    def compress(data, last):
-        # Independent raw DEFLATE segments. Sync flush ends on a byte boundary
-        # with BFINAL clear. Only the final segment terminates the PNG's stream.
-        enc = zlib.compressobj(1, wbits=-15)
-        return enc.compress(data) + enc.flush(zlib.Z_FINISH if last else zlib.Z_SYNC_FLUSH)
-
-    def chunk(kind, data):
-        out.write(struct.pack('>I', len(data)))
-        out.write(kind)
-        out.write(data)
-        out.write(struct.pack('>I', zlib.crc32(data, zlib.crc32(kind))))
-
-    width, height = picture.size
-    stride = width * 4
-    rows = max(1, (1024 * 1024) // (stride + 1))
-    workers = min(4, os.cpu_count() or 1)
-    with open(file, 'wb') as out, ThreadPoolExecutor(max_workers=workers) as pool:
-        out.write(b'\x89PNG\r\n\x1a\n')
-        chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 6, 0, 0, 0))
-        chunk(b'IDAT', b'\x78\x01')  # One zlib header and one Adler-32 for the entire page.
-        pending = deque()
-        checksum = 1
-        for top in range(0, height, rows):
-            bottom = min(height, top + rows)
-            # Leave filter byte 0 before every scanline, including fully transparent RGB.
-            raw = memoryview(picture.crop((0, top, width, bottom)).tobytes())
-            data = bytearray((bottom - top) * (stride + 1))
-            for row in range(bottom - top):
-                start = row * (stride + 1) + 1
-                data[start:start + stride] = raw[row * stride:(row + 1) * stride]
-            pending.append(pool.submit(compress, data, bottom == height))
-            checksum = zlib.adler32(data, checksum)
-            if len(pending) >= workers:
-                chunk(b'IDAT', pending.popleft().result())
-        for future in pending:
-            chunk(b'IDAT', future.result())
-        chunk(b'IDAT', struct.pack('>I', checksum))
-        chunk(b'IEND', b'')
-
-
-def skeleton_data(resource):
-    data = resource.data()
-    if resource.name.lower().endswith('.json') or data[:1] in (b'{', b'\xef'):
-        return spine.read_json_skeleton(data)
-    return spine.read_skeleton(data)
 
 
 def bundle_picture_pairs(objects, resolve, excluded, material_cache=None):
@@ -543,8 +362,7 @@ def pair_alpha(resources):
 @lru_cache(maxsize=1)
 def theme_art(file, stamp):
     """The game's theme chooser and art magazine store same-named sprites in different folders."""
-    import UnityPy
-    from worker import MAX_BUNDLE
+    from worker import MAX_BUNDLE, UnityPy
     if stamp[0] > MAX_BUNDLE:
         raise ValueError('Theme gallery exceeds size limit')
     result = {}
@@ -565,13 +383,12 @@ def theme_art(file, stamp):
 
 class Contents:
     def __init__(self, request):
-        self.enhance = request.get('enhance') is not False
+        self.files = Files(request.get('blocks') is True)
         self.roots = game_roots(request.get('gamePath'))
         self.items = []
         self.companions = []
         self.makers = {}
         self.warnings = []
-        self.views = {}
         self.atlas_files = set()
         self.titles = None
         self.bundles = []
@@ -589,9 +406,10 @@ class Contents:
             self.read_bundles(game_character_bundles(self.roots, characters))
             self.finish()
             return
+        from convert import is_bundle
         self.root = Path(request['source']).resolve(strict=True)
         if self.root.is_file():
-            if self.root.suffix.lower() not in ('.ab', '.bundle', '.unity3d'):
+            if not is_bundle(self.root):
                 raise ValueError('Not an asset bundle')
             theme = request.get('themeId')
             if theme and re.fullmatch(r'tm_\w+', theme):
@@ -618,7 +436,7 @@ class Contents:
         bundles = []
         for file in inputs:
             relative = file.relative_to(self.root).as_posix()
-            if file.suffix.lower() in ('.ab', '.bundle', '.unity3d'):
+            if is_bundle(file):
                 bundles.append((relative, file))
                 continue
             binding = bindings.get(file, {})
@@ -759,6 +577,7 @@ class Contents:
             replacements = {id(record['object']): by_name[normalized(record['target'])]
                             for record in records if normalized(record['target']) in by_name}
             for asset in env.assets:
+                asset.place = str(file), logical_path(bundle)
                 resolve = resolver(asset.objects)
                 groups = [group for tree in bundle_trees(asset.objects).values()
                           for group in portrait_groups(tree, resolve)]
@@ -767,7 +586,7 @@ class Contents:
                 # Sprite data point at the colour texture. Some older components
                 # supply the mask directly, outside the Sprite's render data.
                 used = set()
-                def draw(sprite, alpha, output):
+                def draw(sprite, alpha, out, name):
                     render = sprite.read_typetree()['m_RD']
                     main = resolve(render.get('texture'), 'Texture2D')
                     alpha = alpha or resolve(render.get('alphaTexture'), 'Texture2D')
@@ -776,10 +595,10 @@ class Contents:
                     if colour or mask:
                         used.add(sprite.path_id)
                     if colour is None and alpha is None:
-                        return write_sprite(sprite, None, output)
+                        return self.write_sprite(out, name, sprite)
                     if alpha and not mask:
                         mask = Resource('', bundle, obj=alpha)
-                    return Resource('', bundle, file=colour.file if colour else None, obj=main, alpha=mask).write_png(output)
+                    return self.files.texture(out, name, Resource('', bundle, file=colour.file if colour else None, obj=main, alpha=mask))
                 result = self.write_portrait(out, groups, draw)
                 if used:
                     return result
@@ -790,7 +609,7 @@ class Contents:
                   if not EXPRESSION.fullmatch(key.split('__texture_')[-1]) and key.split('__texture_')[-1] != 'alpha']
         if not bodies:
             raise ValueError('Missing story portrait body')
-        return self.write_portrait(out, [({}, res, None, []) for res in bodies], lambda res, _, output: res.write_png(output))
+        return self.write_portrait(out, [({}, res, None, []) for res in bodies], lambda res, _, out, name: self.files.texture(out, name, res))
 
     def bind_model_pages(self, textures, local_models):
         """Recover page-only replacements through the game's material references.
@@ -821,6 +640,7 @@ class Contents:
                         continue
                     pair_alpha(resources.values())
                     for asset in env.assets:
+                        asset.place = str(file), logical_path(relative)
                         for oid, label, skeleton, atlases in bundle_models(bundle_trees(asset.objects), resolver(asset.objects)):
                             if not atlases or any(not pages for _, pages in atlases):
                                 continue
@@ -855,7 +675,9 @@ class Contents:
                 skeletons[key(stem)] = resource
             elif suffix == '.atlas':
                 atlases[key(stem)] = resource
-            elif suffix == '.png':
+            elif suffix == '.png' or suffix in OTHER_FORMATS:
+                # An import makes them PNG files of that name.
+                resource.name = PurePosixPath(resource.name).stem + '.png'
                 textures.append(resource)
             else:
                 others.append(resource)
@@ -894,14 +716,18 @@ class Contents:
         # Separate masks are inputs, not additional illustrations or covers.
         self.atlas_files.update(resource.source for resource in alphas.values())
         for resource in others:
-            suffix = PurePosixPath(resource.name).suffix.lower()
-            if suffix in AUDIO_EXTS:
-                entry = {'id': item_id('audio', resource.source), 'kind': 'audio', 'name': resource.name, 'source': resource.source, 'origin': 'mod'}
+            stem, suffix = PurePosixPath(resource.name).stem, PurePosixPath(resource.name).suffix.lower()
+            if suffix in AUDIO_EXTS or suffix == '.fsb':
+                entry = {'id': item_id('audio', resource.source), 'kind': 'audio', 'name': stem, 'source': resource.source, 'origin': 'mod'}
                 if resource.bundle:
                     entry['bundle'] = resource.bundle
-                if suffix == '.wav':
-                    entry['length'] = wav_length(resource)
-                self.add(entry, lambda out, resource=resource, suffix=suffix: self.write_audio(out, resource.data(), suffix))
+                    title = self.voice_title(resource.bundle, stem)
+                    if title:
+                        entry['title'] = title
+                length = sound_length(resource.file)
+                if length is not None:
+                    entry['length'] = length
+                self.add(entry, lambda out, resource=resource: self.write_sound(out, resource.data(), resource.name))
             elif suffix in TEXT_EXTS:
                 self.add({'id': item_id('text', resource.source), 'kind': 'text', 'name': resource.name, 'source': resource.source, 'origin': 'mod'}, lambda out, resource=resource: self.write_text(out, resource.data()))
 
@@ -909,7 +735,7 @@ class Contents:
         self.add({'id': item_id(kind, resource.source, resource.name), 'kind': kind, 'name': resource.name, 'category': category(resource.name), 'subject': subject(resource.name), 'source': resource.source, 'origin': resource.origin, 'alpha': resource.alpha is not None, **({'bundle': resource.bundle} if resource.bundle else {})},
                  lambda out: self.write_picture(out, resource))
 
-    def add_model(self, label, parts, bundle, identity, view=None, borrowed_source=None):
+    def add_model(self, label, parts, bundle, identity, settings=None, borrowed_source=None):
         """A Spine model; parts the Mod leaves out come from the game bundle it replaces, so
         without the game such a model is not listed."""
         missing = parts['skeleton'] is None or not parts['atlases'] or any(not pages for _, pages in parts['atlases'])
@@ -924,24 +750,12 @@ class Contents:
             item['borrowed'] = True
         def make(out):
             complete = self.complete(label, parts, bundle) if missing else parts
-            framing = view
-            # A loose dynamic illustration is framed like the game bundle it replaces.
-            if framing is None and item['role'] == 'dynamic' and bundle and self.roots:
-                framing = self.game_view(label, bundle)
-            return self.write_model(out, complete, framing, item['role'], bundle)
+            known = settings
+            # A loose model moves and is framed as the one of the game bundle it replaces.
+            if known is None and bundle and self.roots:
+                known = {key(name): facts for name, facts in settings_of(self.roots, bundle).items()}.get(key(label))
+            return self.files.model(out, complete['skeleton'], complete['atlases'], item['role'], known)
         self.add(item, make)
-
-    def game_view(self, label, bundle):
-        import UnityPy
-        for _, file in requested_bundles(self.roots, [bundle]):
-            env = UnityPy.load(file.read_bytes())
-            for asset in env.assets:
-                objects = asset.objects
-                views = camera_views(objects, bundle_trees(objects), resolver(objects))
-                for oid, view in views.items():
-                    if key(re.sub(r'\.(?:skel|json)(?:\.txt)?$', '', object_name(objects[oid]), flags=re.I)) == key(label):
-                        return view
-        return None
 
     def complete(self, label, parts, bundle):
         records = self.game_resources(label, bundle)
@@ -975,18 +789,22 @@ class Contents:
             sources = current_bundles(self.roots, ids, [label + '.skel']) if ids else []
         resources = []
         for relative, file in sources:
-            records, _, _ = bundle_records(file)
+            records, _, _, env = bundle_records(file, return_env=True)
+            for asset in env.assets:
+                asset.place = str(file), logical_path(relative)
             resources.extend(Resource(record['target'], 'game:' + logical_path(relative), origin='game', obj=record['object']) for record in records)
         return resources
 
     # Bundles: models through their Spine components, portraits, then every object.
     def add_bundle(self, relative, file):
-        import UnityPy
-        from worker import MAX_BUNDLE
+        from worker import MAX_BUNDLE, UnityPy, clip_data
         if file.stat().st_size > MAX_BUNDLE:
             raise ValueError('Bundle exceeds 512 MiB')
+        from convert import identity
         env = UnityPy.load(file.read_bytes())
+        logical = identity(env)[0] or logical_path(relative)
         for asset in env.assets:
+            asset.place = str(file), logical
             objects = asset.objects
             trees = bundle_trees(objects)
             if self.linked_effects and self.roots and not any(obj.type.name in ('Texture2D', 'Sprite', 'TextAsset') for obj in objects.values()):
@@ -995,7 +813,7 @@ class Contents:
                 if effects:
                     self.add_effects(relative, effects)
             resolve = resolver(objects)
-            views = camera_views(objects, trees, resolve)
+            settings = model_settings(objects, trees, resolve)
 
             used = set()
             materials = {}
@@ -1007,7 +825,7 @@ class Contents:
                 for atlas, pages in atlases:
                     used.add(atlas.path_id)
                     used.update(obj.path_id for pair in pages for obj in pair if obj is not None)
-                self.add_model(label, model_resources(relative, skeleton, atlases), None, f'bundle:{relative}:{oid}', views.get(skeleton.path_id))
+                self.add_model(label, model_resources(relative, skeleton, atlases), None, f'bundle:{relative}:{oid}', settings.get(skeleton.path_id, {}))
             portrait_masks = set()
             for oid, tree in trees.items():
                 groups = portrait_groups(tree, resolve)
@@ -1040,8 +858,17 @@ class Contents:
                 name = clip.m_Name if clip is not None else object_name(obj)
                 entry = {'id': item_id('object', relative, oid), 'kind': {'Texture2D': 'image', 'Sprite': 'image', 'TextAsset': 'text', 'AudioClip': 'audio'}[kind], 'name': name, 'type': kind, 'source': relative, 'origin': 'mod' if self.root else 'game', 'bundleObject': True}
                 if kind == 'AudioClip':
-                    # The clip's own record of its length lists it without decoding it.
+                    entry['bundle'] = logical
+                    # The clip's own record of its length lists it without decoding it. In a Mod it
+                    # is often still that of the clip it replaces.
                     entry['length'] = round(float(clip.m_Length or 0), 3)
+                    if self.root:
+                        try:
+                            data = clip_data(clip)
+                            if data[:4] != b'FSB5':
+                                entry['length'] = round(audio.describe(data).seconds, 3)
+                        except (ValueError, struct.error, IndexError):
+                            pass
                     title = self.voice_title(relative, name)
                     if title:
                         entry['title'] = title
@@ -1057,8 +884,7 @@ class Contents:
     def add_effects(self, relative, effects):
         """Some summon skins only redirect a particle effect. Restrict preview
         to the named prefab's own preload slice in the shared game bundle."""
-        import UnityPy
-        from worker import MAX_BUNDLE
+        from worker import MAX_BUNDLE, UnityPy
         paths = {'dyn/battle/prefabs/effects/' + name + '.prefab' for name in effects}
         for _, (bundle, assets) in (bundle_assets(self.roots) or {}).items():
             if not any(name.casefold() in paths for name in assets):
@@ -1067,6 +893,7 @@ class Contents:
             if not file or file.stat().st_size > MAX_BUNDLE:
                 continue
             for asset in UnityPy.load(file.read_bytes()).assets:
+                asset.place = str(file), bundle
                 resolve = resolver(asset.objects)
                 for obj in asset.objects.values():
                     if obj.type.name != 'AssetBundle':
@@ -1098,127 +925,73 @@ class Contents:
                                      lambda out, texture=texture: self.write_object_picture(out, texture))
 
     def write_picture(self, out, resource):
-        art = resource.name.lower().startswith(('illust_', 'avg_', 'bg_', 'cg_')) or (resource.bundle or '').startswith(('avg/imgs/', 'arts/ui/namecardskin/'))
-        width, height = resource.write_png(out / 'image.png', enhance=self.enhance and art)
-        return {'image': 'image.png', 'width': width, 'height': height}
+        return self.files.texture(out, 'image', resource)
+
+    def write_sprite(self, out, name, sprite, alpha=None):
+        """A sprite. The usual one shows a whole texture, which is written as that."""
+        whole = whole_texture(sprite)
+        if whole:
+            texture, mask, shown = whole
+            mask = alpha or mask
+            return self.files.texture(out, name, Resource('', '', obj=texture, alpha=Resource('', '', obj=mask) if mask is not None else None), shown)
+        picture = sprite_canvas(sprite, alpha)
+        save_png(picture, out / (name + '.png'))
+        return {'image': name + '.png', 'mask': None, 'width': picture.width, 'height': picture.height}
 
     def write_object_picture(self, out, obj):
-        if obj.type.name == 'Sprite':
-            # UnityPy draws tight sprites from the mesh UVs (or the polygon
-            # mask for linear UVs). Restore the original frame and offset too.
-            picture = sprite_canvas(obj)
-        else:
-            from worker import texture_picture
-            data = obj.read()
-            if data.m_Width * data.m_Height > MAX_PIXELS:
-                raise ValueError('Texture is too large')
-            picture = texture_picture(data).convert('RGBA')
-        if self.enhance:
-            picture = reconstruct(picture, art_size(picture.size))
-        save_png(picture, out / 'image.png')
-        return {'image': 'image.png', 'width': picture.width, 'height': picture.height}
+        return self.write_sprite(out, 'image', obj) if obj.type.name == 'Sprite' else self.write_picture(out, Resource('', '', obj=obj))
 
     def write_portrait(self, out, groups, draw=None):
         """A story portrait: per variant the figure, and its expressions in their numbered order. The
         figure is the sprite not named by a number (avg_4014_lunacu_1$1); an expression marked
         isWholeBody replaces the whole figure, the others go where the figure shows its face."""
         variants = []
-        draw = draw or write_sprite
+        draw = draw or (lambda sprite, alpha, out, name: self.write_sprite(out, name, sprite, alpha))
         for variant, (group, body, alpha, numbered) in enumerate(groups, 1):
-            name = f'v{variant}-body.png'
-            width, height = draw(body, alpha, out / name)
-            expressions = []
-            for number, sprite, alpha, whole in numbered:
-                image = f'v{variant}-{number}.png'
-                draw(sprite, alpha, out / image)
-                expressions.append({'number': number, 'image': image, 'whole': whole})
+            figure = draw(body, alpha, out, f'v{variant}-body')
+            width, height = figure['width'], figure['height']
+            expressions = [{**draw(sprite, mask, out, f'v{variant}-{number}'), 'number': number, 'whole': whole} for number, sprite, mask, whole in numbered]
             position = group.get('facePos') or group.get('FacePos') or {}
             size = group.get('faceSize') or group.get('FaceSize') or {}
             # The game measures the place in its own figure. A Mod's may have another resolution.
             rect = body.read_typetree().get('m_Rect') or {} if group else {}
             across, down = width / (rect.get('width') or width), height / (rect.get('height') or height)
-            variants.append({'image': name, 'width': width, 'height': height, 'expressions': expressions,
+            variants.append({**figure, 'expressions': expressions,
                              'face': {'x': position.get('x', 0) * across, 'y': position.get('y', 0) * down,
                                       'width': size.get('x', 0) * across, 'height': size.get('y', 0) * down}})
         return {'variants': variants, 'faceVersion': 1}
-
-    def reference_page(self, bundle, texture, parts, picture):
-        if (not self.roots or not bundle or not texture.file or texture.alpha or max(picture.size) > 1024
-                or not texture.name.lower().startswith(('front_', 'back_', 'build_'))):
-            return None
-        try:
-            from worker import bundle_records
-            for relative, file in requested_bundles(self.roots, [bundle]):
-                records = {r['target'].lower(): r for r in bundle_records(file)[0]}
-                stem = texture.name.lower().removesuffix('.png')
-                record = records.get(stem + '.png')
-                if not record or record.get('alphaObject') or record.get('alphaAmbiguous'):
-                    return None
-                if len(parts['atlases']) != 1:
-                    return None
-                scripts = {}
-                for suffix, asset in (('.skel', parts['skeleton']), ('.atlas', parts['atlases'][0][0])):
-                    source = records.get(stem + suffix)
-                    if not source:
-                        return None
-                    scripts[suffix] = asset.data(), Resource('', relative, obj=source['object']).data()
-                return pc_page(picture, record['object'].read(), logical_path(relative), record['target'], scripts)
-        except (ValueError, OSError, KeyError):
-            return None
-
-    def write_model(self, out, parts, view, model_role, bundle=None):
-        skeleton = skeleton_data(parts['skeleton'])
-        pages, regions = [], []
-        for atlas, textures in parts['atlases']:
-            description = spine.read_atlas(atlas.data().decode('utf-8-sig', 'replace'))
-            if len(textures) < len(description['pages']):
-                raise ValueError('Atlas pages and textures do not match')
-            base = len(pages)
-            for index, page in enumerate(description['pages']):
-                picture = textures[index].picture()
-                straight = has_straight_alpha(picture)
-                name = f'page{base + index + 1}.png'
-                # Keep the atlas dimensions below in the source coordinate space.
-                split = textures[index].alpha is not None and model_role in ('front', 'back', 'battle', 'build')
-                rendered = picture
-                if self.enhance:
-                    rendered = self.reference_page(bundle, textures[index], parts, picture) or reconstruct(
-                        picture, spine_size(picture.size), premultiplied=not straight, split=split,
-                        chibi=model_role in ('front', 'back', 'battle', 'build'))
-                save_png(rendered, out / name)
-                pages.append({'name': page['name'], 'image': name, 'width': page.get('width') or picture.width, 'height': page.get('height') or picture.height, 'origin': textures[index].origin, **({'straight': True} if straight else {})})
-                del picture, rendered  # Release both before decoding the next atlas page.
-            for region in description['regions']:
-                regions.append({**region, 'page': region['page'] + base})
-        sources = {'skeleton': parts['skeleton'].origin, 'atlas': parts['atlases'][0][0].origin}
-        (out / 'model.json').write_text(json.dumps({'skeleton': skeleton, 'role': model_role, 'atlas': {'pages': pages, 'regions': regions}, 'origins': sources, **({'view': view} if view else {})}, separators=(',', ':'), ensure_ascii=False), encoding='utf-8')
-        return {'model': 'model.json', 'modelVersion': 2, 'pages': [page['image'] for page in pages], 'origins': {**sources, 'pages': sorted({page['origin'] for page in pages})}, **({'view': view} if view else {})}
 
     def write_audio(self, out, data, suffix):
         name = 'audio' + suffix
         (out / name).write_bytes(data)
         return {'audio': name, 'type': AUDIO_EXTS[suffix]}
 
-    def write_clip(self, out, obj):
-        from UnityPy.helpers.ResourceReader import get_resource_data
-        clip = obj.read()
-        if clip.m_AudioData:
-            data = bytes(clip.m_AudioData)
-        elif clip.m_Resource and clip.m_Resource.m_Size:
-            resource = clip.m_Resource
-            data = get_resource_data(resource.m_Source, clip.object_reader.assets_file, resource.m_Offset, resource.m_Size)
-        else:
-            raise ValueError('Audio clip without data')
-        data = bytes(data)
-        for magic, suffix, at in ((b'OggS', '.ogg', 0), (b'RIFF', '.wav', 0), (b'ftyp', '.m4a', 4)):
-            if data[at:at + 4] == magic:
-                return self.write_audio(out, data, suffix)
-        if data[:4] == b'FSB5':
+    def write_sound(self, out, data, name=''):
+        """What a sound is says its content: Mods give FSB5 banks, WAV and Ogg the same names. Its
+        true length goes with it, a Mod's clip often still has the original's."""
+        suffix = '.m4a' if data[4:8] == b'ftyp' else audio.sniff(data)
+        if suffix is None:
+            named = PurePosixPath(name).suffix.lower()
+            return self.write_audio(out, data, named) if named in AUDIO_EXTS else {'unsupported': 'unknown'}
+        try:
+            seconds = {'length': round(audio.describe(data).seconds, 3)} if suffix != '.m4a' else {}
+        except (ValueError, struct.error, IndexError):
+            seconds = {}
+        if suffix == '.fsb':
             suffix, decoded = fsb5.decode(data)
-            if suffix:
-                return {**self.write_audio(out, decoded, suffix), 'length': clip.m_Length}
-            return {'unsupported': 'fsb5', 'reason': decoded, 'codec': fsb5.read_bank(data).codec, 'channels': clip.m_Channels, 'frequency': clip.m_Frequency, 'length': clip.m_Length}
-        return {'unsupported': 'unknown', 'channels': clip.m_Channels, 'frequency': clip.m_Frequency, 'length': clip.m_Length}
+            if not suffix:
+                return {'unsupported': 'fsb5', 'reason': decoded, 'codec': fsb5.read_bank(data).codec, **seconds}
+            data = decoded
+        return {**self.write_audio(out, data, suffix), **seconds}
+
+    def write_clip(self, out, obj):
+        from worker import clip_data
+        clip = obj.read()
+        data = clip_data(clip)
+        result = self.write_sound(out, data)
+        if 'unsupported' in result:
+            result.update(channels=clip.m_Channels, frequency=clip.m_Frequency)
+        return {'length': clip.m_Length, **result}
 
     def write_text(self, out, data):
         if spine.is_binary_skeleton(data):
@@ -1228,41 +1001,6 @@ class Contents:
             return {'binary': True, 'size': len(data)}
         (out / 'text.txt').write_text(text, encoding='utf-8')
         return {'text': 'text.txt', 'size': len(data), 'truncated': len(data) > MAX_TEXT}
-
-
-def write_sprite(sprite, alpha, output):
-    picture = sprite_canvas(sprite, alpha)
-    save_png(picture, output)
-    return picture.size
-
-
-def sprite_canvas(sprite, alpha=None):
-    """A sprite at its full rectangle: Unity packs sprites tightly and records the offset."""
-    from PIL import Image
-    data = sprite.read()
-    # SpriteHelper merges alpha before cropping but assumes equal dimensions.
-    # Give it the explicit pair in Unity's bottom-up orientation so it can
-    # still handle the Sprite's own trim, rotation and mesh.
-    render = data.m_RD
-    if render.texture and render.alphaTexture and not data.m_SpriteAtlas and not data.m_AtlasTags:
-        cache = data.assets_file._cache
-        pair = (render.texture.path_id, render.alphaTexture.path_id)
-        if pair not in cache:
-            mask = Resource('', '', obj=render.alphaTexture)
-            merged = Resource('', '', obj=render.texture, alpha=mask).picture()
-            cache[pair] = merged.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
-    picture = data.image.convert('RGBA')
-    tree = sprite.read_typetree()
-    rect, offset = tree.get('m_Rect', {}), tree.get('m_RD', {}).get('textureRectOffset', {})
-    width, height = round(rect.get('width', picture.width)), round(rect.get('height', picture.height))
-    if (width, height) != picture.size and width * height <= MAX_PIXELS:
-        canvas = Image.new('RGBA', (width, height))
-        canvas.paste(picture, (round(offset.get('x', 0)), height - round(offset.get('y', 0)) - picture.height))
-        picture = canvas
-    if alpha:
-        mask = Resource('', '', obj=alpha).picture().getchannel('R')
-        picture.putalpha(mask if mask.size == picture.size else mask.resize(picture.size, Image.Resampling.BILINEAR))
-    return picture
 
 
 def looks_alike(first, second):
@@ -1301,7 +1039,6 @@ def index(request, contents=None):
 
 def extract(request, contents=None):
     """Writes each requested item into output/<id>; a finished one is never rewritten."""
-    from bundle_builder import unhindered
     output = Path(request['output']).resolve()
     if request.get('source'):
         root = Path(request['source']).resolve(strict=True)
@@ -1343,8 +1080,6 @@ def extract(request, contents=None):
         (partial / 'result.json').write_text(json.dumps(result, ensure_ascii=False), encoding='utf-8')
         if target.exists():
             shutil.rmtree(target)
-        # A short-lived Windows reader can block the final directory rename.
-        # Retry the rename only, keeping the already decoded files.
         unhindered(lambda: os.replace(partial, target))
         results[value] = result
     return {'success': True, 'results': results, 'warnings': contents.warnings}
